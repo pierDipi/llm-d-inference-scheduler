@@ -175,6 +175,10 @@ LDFLAGS ?= -s -w
 # Example: BASE_IMAGE=registry.access.redhat.com/ubi9/ubi-micro:9.7 make image-build-epp
 BASE_IMAGE ?=
 
+# Test-only WebSocket echo backend for the E2E suite. Default and release EPP
+# image builds omit it.
+WEBSOCKET_ECHO_ENABLED ?= false
+
 # test packages
 epp_TEST_PACKAGES = $$(go list ./... | grep -v /test/ | grep -v ./pkg/sidecar/ | grep -v ./pkg/coordinator/ | grep -v ./cmd/coordinator | tr '\n' ' ')
 sidecar_TEST_PACKAGES = ./pkg/sidecar/...
@@ -355,6 +359,7 @@ test-e2e-run: image-pull ## Ensure images are present, then run e2e tests
 		$(BUILDER_IMAGE) ./test/scripts/test-e2e-router.sh
 
 .PHONY: test-e2e
+test-e2e: WEBSOCKET_ECHO_ENABLED=true
 test-e2e: image-build-builder image-build ## Build images and run e2e tests
 	$(MAKE) test-e2e-run
 
@@ -500,6 +505,7 @@ image-build-%: check-container-tool ## Build Container image using $(CONTAINER_R
 		--build-arg BUILD_REF=${BUILD_REF} \
 		--build-arg LDFLAGS="$(LDFLAGS)" \
 		$(if $(BASE_IMAGE),--build-arg BASE_IMAGE="$(BASE_IMAGE)") \
+		$(if $(filter epp,$*),--build-arg WEBSOCKET_ECHO_ENABLED=$(WEBSOCKET_ECHO_ENABLED)) \
 		-t $($*_IMAGE) -f Dockerfile.$* .
 
 .PHONY: image-build-builder

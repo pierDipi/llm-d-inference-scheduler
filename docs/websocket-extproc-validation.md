@@ -140,10 +140,11 @@ header with the upgrade request.
 
 Run the commands from the repository root.
 
-Build the local EPP image:
+Build the local EPP image with the test receiver enabled. The build argument
+defaults to `false`, so normal EPP image builds omit `websocket-echo`:
 
 ```sh
-make image-build-epp
+make image-build-epp WEBSOCKET_ECHO_ENABLED=true
 ```
 
 If the simulator and sidecar images are not already present locally, pull the
