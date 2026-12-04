@@ -234,17 +234,24 @@ WebSocket frame and connection overhead around the 5 MiB application payload.
 
 ## Additional focused checks
 
-Run the hermetic `ext_proc` accounting test:
+Run the focused hermetic `ext_proc` tests:
 
 ```sh
 make test-integration-hermetic \
-  PATTERN='TestWebSocketUpgradeInFlightAccounting'
+  PATTERN='TestWebSocket(UpgradeInFlightAccounting|RealtimeRequestShapes|ConcurrentInFlightAccounting|HandshakeUsesTokenLoadScorer)'
 ```
 
-This test drives EPP's gRPC server directly. It checks normal HTTP handling,
-one scorer invocation for the handshake, masked and unmasked large frames,
-arbitrary chunk boundaries, response re-chunking, byte preservation, and
-accounting release.
+These tests drive EPP's gRPC server directly.
+
+| Test | Verified behavior |
+|---|---|
+| `TestWebSocketUpgradeInFlightAccounting` | Normal HTTP handling, one scorer invocation for the handshake, masked and unmasked 5 MiB frames, arbitrary chunk boundaries, response re-chunking, byte preservation, and accounting release |
+| `TestWebSocketRealtimeRequestShapes` | Valid Omni realtime JSON events, 128 KiB binary audio, fragmented text with an interleaved control frame, invalid JSON, empty text, and interleaved text and binary frames are forwarded byte-for-byte without rescheduling |
+| `TestWebSocketConcurrentInFlightAccounting` | Three simultaneous sessions count as three in-flight and running requests, data frames do not reschedule, and each session releases independently on close |
+| `TestWebSocketHandshakeUsesTokenLoadScorer` | A normal streaming request contributes 256 in-flight tokens to one of two endpoints, and the WebSocket handshake selects the other endpoint while contributing zero tokens |
+
+The realtime shape matrix checks transport and accounting invariance. EPP does
+not parse Omni realtime event semantics from those frames.
 
 Run the focused race tests:
 

@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -584,7 +585,7 @@ dataLayer:
 	h.ExpectMetrics(map[string]string{
 		"llm_d_epp_inflight_requests": inFlightMetric(h.Namespace, 1),
 		"llm_d_epp_inflight_tokens":   inFlightTokenMetric(h.Namespace),
-		"llm_d_epp_request_running":   runningRequestMetric(modelMyModelTarget, modelMyModelTarget, 1),
+		"llm_d_epp_request_running":   runningRequestMetric(1),
 		"llm_d_epp_request_total": eppharness.CleanMetric(fmt.Sprintf(`
 # HELP llm_d_epp_request_total [ALPHA] Total number of processed requests.
 # TYPE llm_d_epp_request_total counter
@@ -656,13 +657,372 @@ llm_d_epp_request_total{api_surface="unknown",fairness_id="default-flow",model_n
 	h.ExpectMetrics(map[string]string{
 		"llm_d_epp_inflight_requests": inFlightMetric(h.Namespace, 0),
 		"llm_d_epp_inflight_tokens":   inFlightTokenMetric(h.Namespace),
-		"llm_d_epp_request_running":   runningRequestMetric(modelMyModelTarget, modelMyModelTarget, 0),
+		"llm_d_epp_request_running":   runningRequestMetric(0),
 		"llm_d_epp_request_total": eppharness.CleanMetric(fmt.Sprintf(`
 # HELP llm_d_epp_request_total [ALPHA] Total number of processed requests.
 # TYPE llm_d_epp_request_total counter
 llm_d_epp_request_total{api_surface="unknown",fairness_id="default-flow",model_name=%q,priority="0",target_model_name=%q} 2
 `, modelMyModelTarget, modelMyModelTarget)),
 	})
+}
+
+const websocketSchedulerConfig = `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: openai-parser
+- type: token-producer
+  parameters:
+    backend: estimate
+- type: mock-metrics-source
+- type: core-metrics-extractor
+- type: inflight-load-producer
+- type: token-load-scorer
+- type: max-score-picker
+- type: single-profile-handler
+requestHandler:
+  parsers:
+  - pluginRef: openai-parser
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker
+dataLayer:
+  injectDefaults: false
+  sources:
+  - pluginRef: mock-metrics-source
+`
+
+func TestWebSocketRealtimeRequestShapes(t *testing.T) {
+	h := eppharness.NewTestHarness(
+		t.Context(),
+		t,
+		eppharness.WithStandardMode(),
+		eppharness.WithConfigText(websocketSchedulerConfig),
+	).WithBaseResources()
+	pods := []eppharness.PodState{eppharness.P(0, 0, 0.1, modelMyModelTarget)}
+	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
+
+	audioPayload := make([]byte, 128<<10)
+	for i := range audioPayload {
+		audioPayload[i] = byte(i)
+	}
+	tests := []struct {
+		name         string
+		clientFrames [][]byte
+		serverFrames [][]byte
+	}{
+		{
+			name: "omni_realtime_json_events",
+			clientFrames: [][]byte{
+				websocketTextFrame([]byte(`{"type":"session.update","session":{"voice":"alloy"}}`), true),
+				websocketTextFrame([]byte(`{"type":"input_audio_buffer.append","audio":"base64-audio"}`), true),
+				websocketTextFrame([]byte(`{"type":"response.create","response":{"modalities":["text"]}}`), true),
+			},
+			serverFrames: [][]byte{
+				websocketTextFrame([]byte(`{"type":"session.updated"}`), false),
+				websocketTextFrame([]byte(`{"type":"input_audio_buffer.committed"}`), false),
+				websocketTextFrame([]byte(`{"type":"response.created"}`), false),
+			},
+		},
+		{
+			name: "binary_audio",
+			clientFrames: [][]byte{
+				websocketFrame(true, 0x2, audioPayload, true),
+			},
+			serverFrames: [][]byte{
+				websocketFrame(true, 0x2, audioPayload, false),
+			},
+		},
+		{
+			name: "fragmented_text_with_control_frame",
+			clientFrames: [][]byte{
+				websocketFrame(false, 0x1, []byte(`{"type":"response.create"`), true),
+				websocketFrame(true, 0x9, []byte("keepalive"), true),
+				websocketFrame(true, 0x0, []byte(`,"response":{"modalities":["text"]}}`), true),
+			},
+			serverFrames: [][]byte{
+				websocketFrame(false, 0x1, []byte(`{"type":"response.delta"`), false),
+				websocketFrame(true, 0xA, []byte("keepalive"), false),
+				websocketFrame(true, 0x0, []byte(`,"delta":"hello"}`), false),
+			},
+		},
+		{
+			name: "invalid_json_and_empty_text",
+			clientFrames: [][]byte{
+				websocketTextFrame([]byte(`not-json`), true),
+				websocketTextFrame(nil, true),
+			},
+			serverFrames: [][]byte{
+				websocketTextFrame([]byte(`also-not-json`), false),
+				websocketTextFrame(nil, false),
+			},
+		},
+		{
+			name: "interleaved_text_and_binary",
+			clientFrames: [][]byte{
+				websocketTextFrame([]byte(`{"type":"input_audio_buffer.append"}`), true),
+				websocketFrame(true, 0x2, []byte{0x00, 0x01, 0x02, 0x03}, true),
+				websocketTextFrame([]byte(`{"type":"response.create"}`), true),
+			},
+			serverFrames: [][]byte{
+				websocketTextFrame([]byte(`{"type":"response.text.delta","delta":"hi"}`), false),
+				websocketFrame(true, 0x2, []byte{0xff, 0xfe, 0xfd}, false),
+			},
+		},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scorerCallsBefore := tokenLoadScorerSampleCount(t)
+			requestChunks := splitWebSocketFrames(tc.clientFrames, 64<<10)
+			upgradeHeaders := map[string]string{
+				reqcommon.RequestIDHeaderKey: fmt.Sprintf("websocket-shape-%d", i),
+				metadata.ModelNameRewriteKey: modelMyModelTarget,
+			}
+			client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+			require.NoError(t, err)
+
+			responses, err := fwkepp.StreamedRequest(
+				t, client, websocketUpgradeRequests(upgradeHeaders, requestChunks...), 1+len(requestChunks))
+			require.NoError(t, err)
+			require.Len(t, responses, 1+len(requestChunks))
+			for j, chunk := range requestChunks {
+				require.Equal(t, chunk,
+					responses[j+1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody(),
+					"client frame chunk %d must be forwarded unchanged", j)
+			}
+
+			require.Equal(t, scorerCallsBefore+1, tokenLoadScorerSampleCount(t),
+				"the WebSocket handshake must invoke the scheduler once")
+			scorerCallsAfterClientFrames := tokenLoadScorerSampleCount(t)
+			expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+				map[string]int{"pod-0-rank-0": 1})
+			expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+				map[string]int{"pod-0-rank-0": 0})
+
+			responseChunks := splitWebSocketFrames(tc.serverFrames, 64<<10)
+			responseRequests := websocketResponseRequests(responseChunks...)
+			expectedResponses := expectedWebSocketResponseReplies(responseChunks)
+			responses, err = streamWebSocketChunks(t, client, responseRequests, expectedResponses)
+			require.NoError(t, err)
+			require.Len(t, responses, expectedResponses)
+			forwardedResponse := flattenWebSocketResponses(responses)
+			wantResponse := joinWebSocketChunks(responseChunks)
+			require.True(t, bytes.Equal(wantResponse, forwardedResponse),
+				"server frame mismatch: got %d bytes, want %d bytes, first difference at byte %d",
+				len(forwardedResponse), len(wantResponse), firstDifference(wantResponse, forwardedResponse))
+
+			require.Equal(t, scorerCallsAfterClientFrames, tokenLoadScorerSampleCount(t),
+				"server data frames must not reschedule the session")
+			closeResponses, err := streamWebSocketRequestsUntilClose(t, client,
+				[]*extProcPb.ProcessingRequest{websocketResponseBody(websocketCloseFrame())})
+			require.NoError(t, err)
+			require.NotEmpty(t, closeResponses)
+			forwardedResponse = append(forwardedResponse, flattenWebSocketResponses(closeResponses)...)
+			wantResponse = append(wantResponse, websocketCloseFrame()...)
+			require.True(t, bytes.Equal(wantResponse, forwardedResponse),
+				"server close frame mismatch: got %d bytes, want %d bytes",
+				len(forwardedResponse), len(wantResponse))
+
+			expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+				map[string]int{"pod-0-rank-0": 0})
+			expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+				map[string]int{"pod-0-rank-0": 0})
+			h.ExpectMetrics(map[string]string{
+				"llm_d_epp_request_running": runningRequestMetric(0),
+			})
+		})
+	}
+}
+
+func TestWebSocketConcurrentInFlightAccounting(t *testing.T) {
+	h := eppharness.NewTestHarness(
+		t.Context(),
+		t,
+		eppharness.WithStandardMode(),
+		eppharness.WithConfigText(websocketSchedulerConfig),
+	).WithBaseResources()
+	pods := []eppharness.PodState{eppharness.P(0, 0, 0.1, modelMyModelTarget)}
+	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
+
+	const sessions = 3
+	scorerCallsBefore := tokenLoadScorerSampleCount(t)
+	clients := make([]extProcPb.ExternalProcessor_ProcessClient, 0, sessions)
+	for i := range sessions {
+		frame := websocketTextFrame([]byte(fmt.Sprintf("session-%d", i)), true)
+		upgradeHeaders := map[string]string{
+			reqcommon.RequestIDHeaderKey: fmt.Sprintf("websocket-concurrent-%d", i),
+			metadata.ModelNameRewriteKey: modelMyModelTarget,
+		}
+		client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+		require.NoError(t, err)
+		responses, err := fwkepp.StreamedRequest(
+			t, client, websocketUpgradeRequests(upgradeHeaders, frame), 2)
+		require.NoError(t, err)
+		require.Len(t, responses, 2)
+		require.Equal(t, frame,
+			responses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+		clients = append(clients, client)
+	}
+
+	require.Equal(t, scorerCallsBefore+sessions, tokenLoadScorerSampleCount(t),
+		"each WebSocket handshake must invoke the scheduler once")
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{"pod-0-rank-0": sessions})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{"pod-0-rank-0": 0})
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_request_running": runningRequestMetric(sessions),
+	})
+
+	scorerCallsAfterHandshakes := tokenLoadScorerSampleCount(t)
+	for i, client := range clients {
+		frame := websocketFrame(true, 0x2, []byte{byte(i), 0x01, 0x02}, true)
+		responses, err := streamWebSocketChunks(t, client,
+			[]*extProcPb.ProcessingRequest{websocketRequestBody(frame)}, 1)
+		require.NoError(t, err)
+		require.Len(t, responses, 1)
+		require.Equal(t, frame,
+			responses[0].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	}
+	require.Equal(t, scorerCallsAfterHandshakes, tokenLoadScorerSampleCount(t),
+		"data frames on concurrent WebSocket sessions must not reschedule")
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{"pod-0-rank-0": sessions})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{"pod-0-rank-0": 0})
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_request_running": runningRequestMetric(sessions),
+	})
+
+	_, err := streamWebSocketRequestsUntilClose(t, clients[1],
+		[]*extProcPb.ProcessingRequest{websocketResponseBody(websocketCloseFrame())})
+	require.NoError(t, err)
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{"pod-0-rank-0": sessions - 1})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{"pod-0-rank-0": 0})
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_request_running": runningRequestMetric(sessions - 1),
+	})
+
+	for _, client := range []extProcPb.ExternalProcessor_ProcessClient{clients[0], clients[2]} {
+		_, err = streamWebSocketRequestsUntilClose(t, client,
+			[]*extProcPb.ProcessingRequest{websocketResponseBody(websocketCloseFrame())})
+		require.NoError(t, err)
+	}
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{"pod-0-rank-0": 0})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{"pod-0-rank-0": 0})
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_request_running": runningRequestMetric(0),
+	})
+}
+
+func TestWebSocketHandshakeUsesTokenLoadScorer(t *testing.T) {
+	h := eppharness.NewTestHarness(
+		t.Context(),
+		t,
+		eppharness.WithStandardMode(),
+		eppharness.WithConfigText(websocketSchedulerConfig),
+	).WithBaseResources()
+	pods := []eppharness.PodState{
+		eppharness.P(0, 0, 0.1, modelMyModelTarget),
+		eppharness.P(1, 0, 0.1, modelMyModelTarget),
+	}
+	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
+
+	prompt := strings.Repeat("a", 1024)
+	normalRequestBody := fmt.Sprintf(
+		`{"model":%q,"prompt":%q,"stream":true}`, modelMyModel, prompt)
+	normalRequests := fwkepp.ReqRaw(map[string]string{
+		":path":                      "/v1/completions",
+		metadata.ObjectiveKey:        modelMyModel,
+		metadata.ModelNameRewriteKey: modelMyModelTarget,
+		reqcommon.RequestIDHeaderKey: "websocket-load-normal",
+	}, normalRequestBody)
+	normalClient, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+	require.NoError(t, err)
+	normalResponses, err := fwkepp.StreamedRequest(t, normalClient, normalRequests, 2)
+	require.NoError(t, err)
+	require.Len(t, normalResponses, 2)
+	normalEndpoint := headerValue(
+		normalResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders(),
+		metadata.DestinationEndpointKey)
+	require.NotEmpty(t, normalEndpoint, "normal request must select an endpoint")
+	loadedPod, unloadedPod := "pod-0-rank-0", "pod-1-rank-0"
+	if normalEndpoint == "192.168.1.2:8000" {
+		loadedPod, unloadedPod = unloadedPod, loadedPod
+	} else {
+		require.Equal(t, "192.168.1.1:8000", normalEndpoint,
+			"normal request must select one of the two configured endpoints")
+	}
+
+	const normalPromptTokens = 256
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{loadedPod: 1, unloadedPod: 0})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{loadedPod: normalPromptTokens, unloadedPod: 0})
+
+	scorerCallsBefore := tokenLoadScorerSampleCount(t)
+	handshakeFrame := websocketTextFrame([]byte(`{"type":"response.create"}`), true)
+	websocketClient, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+	require.NoError(t, err)
+	websocketResponses, err := fwkepp.StreamedRequest(t, websocketClient, websocketUpgradeRequests(map[string]string{
+		reqcommon.RequestIDHeaderKey: "websocket-load-session",
+		metadata.ModelNameRewriteKey: modelMyModelTarget,
+	}, handshakeFrame), 2)
+	require.NoError(t, err)
+	require.Len(t, websocketResponses, 2)
+	websocketEndpoint := headerValue(
+		websocketResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders(),
+		metadata.DestinationEndpointKey)
+	expectedWebsocketEndpoint := "192.168.1.1:8000"
+	if unloadedPod == "pod-1-rank-0" {
+		expectedWebsocketEndpoint = "192.168.1.2:8000"
+	}
+	require.Equal(t, expectedWebsocketEndpoint, websocketEndpoint,
+		"WebSocket handshake must avoid the endpoint carrying normal-request token load")
+	require.Equal(t, handshakeFrame,
+		websocketResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	require.Equal(t, scorerCallsBefore+1, tokenLoadScorerSampleCount(t))
+
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{loadedPod: 1, unloadedPod: 1})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{loadedPod: normalPromptTokens, unloadedPod: 0})
+	expectRunningRequests(t, 2)
+
+	dataFrame := websocketFrame(true, 0x2, []byte("audio"), true)
+	dataResponses, err := streamWebSocketChunks(t, websocketClient,
+		[]*extProcPb.ProcessingRequest{websocketRequestBody(dataFrame)}, 1)
+	require.NoError(t, err)
+	require.Len(t, dataResponses, 1)
+	require.Equal(t, dataFrame,
+		dataResponses[0].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	require.Equal(t, scorerCallsBefore+1, tokenLoadScorerSampleCount(t),
+		"WebSocket data frames must not change scheduler input")
+
+	_, err = streamWebSocketRequestsUntilClose(t, websocketClient,
+		[]*extProcPb.ProcessingRequest{websocketResponseBody(websocketCloseFrame())})
+	require.NoError(t, err)
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{loadedPod: 1, unloadedPod: 0})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{loadedPod: normalPromptTokens, unloadedPod: 0})
+	expectRunningRequests(t, 1)
+
+	require.NoError(t, normalClient.CloseSend())
+	_, err = streamWebSocketRequestsUntilClose(t, normalClient, nil)
+	require.NoError(t, err)
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{loadedPod: 0, unloadedPod: 0})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{loadedPod: 0, unloadedPod: 0})
+	expectRunningRequests(t, 0)
 }
 
 func streamWebSocketRequestsUntilClose(
@@ -875,7 +1235,11 @@ func expectedWebSocketResponseReplies(chunks [][]byte) int {
 	return replies
 }
 
-func websocketTextFrame(payload []byte, masked bool) []byte {
+func websocketCloseFrame() []byte {
+	return []byte{0x88, 0x02, 0x03, 0xe8}
+}
+
+func websocketFrame(fin bool, opcode byte, payload []byte, masked bool) []byte {
 	length := len(payload)
 	headerLen := 2
 	switch {
@@ -890,7 +1254,10 @@ func websocketTextFrame(payload []byte, masked bool) []byte {
 	}
 
 	frame := make([]byte, headerLen, headerLen+length)
-	frame[0] = 0x81
+	frame[0] = opcode
+	if fin {
+		frame[0] |= 0x80
+	}
 	if masked {
 		frame[1] = 0x80
 	} else {
@@ -918,6 +1285,10 @@ func websocketTextFrame(payload []byte, masked bool) []byte {
 	return frame
 }
 
+func websocketTextFrame(payload []byte, masked bool) []byte {
+	return websocketFrame(true, 0x1, payload, masked)
+}
+
 func splitWebSocketFrame(frame []byte, chunkSize int) [][]byte {
 	chunks := make([][]byte, 0, (len(frame)+chunkSize-1)/chunkSize)
 	for len(frame) > chunkSize {
@@ -925,6 +1296,31 @@ func splitWebSocketFrame(frame []byte, chunkSize int) [][]byte {
 		frame = frame[chunkSize:]
 	}
 	return append(chunks, frame)
+}
+
+func splitWebSocketFrames(frames [][]byte, chunkSize int) [][]byte {
+	chunks := make([][]byte, 0, len(frames))
+	for _, frame := range frames {
+		chunks = append(chunks, splitWebSocketFrame(frame, chunkSize)...)
+	}
+	return chunks
+}
+
+func joinWebSocketChunks(chunks [][]byte) []byte {
+	var joined []byte
+	for _, chunk := range chunks {
+		joined = append(joined, chunk...)
+	}
+	return joined
+}
+
+func flattenWebSocketResponses(responses []*extProcPb.ProcessingResponse) []byte {
+	var forwarded []byte
+	for _, response := range responses {
+		forwarded = append(forwarded,
+			response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()...)
+	}
+	return forwarded
 }
 
 func firstDifference(want, got []byte) int {
@@ -994,12 +1390,86 @@ llm_d_epp_inflight_tokens{endpoint_name="pod-0-rank-0",fairness_id="default-flow
 `, namespace))
 }
 
-func runningRequestMetric(model, target string, value int) string {
+func expectInFlightMetrics(t *testing.T, h *eppharness.TestHarness, name string, want map[string]int) {
+	t.Helper()
+
+	got := func() (map[string]int, error) {
+		families, err := crmetrics.Registry.Gather()
+		if err != nil {
+			return nil, err
+		}
+		values := make(map[string]int, len(want))
+		for endpoint := range want {
+			values[endpoint] = 0
+		}
+		for _, family := range families {
+			if family.GetName() != name {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				labels := make(map[string]string, len(metric.GetLabel()))
+				for _, label := range metric.GetLabel() {
+					labels[label.GetName()] = label.GetValue()
+				}
+				if labels["namespace"] != h.Namespace {
+					continue
+				}
+				values[labels["endpoint_name"]] += int(metric.GetGauge().GetValue())
+			}
+		}
+		return values, nil
+	}
+
+	assert.Eventually(t, func() bool {
+		values, err := got()
+		return err == nil && maps.Equal(want, values)
+	}, 2*time.Second, 50*time.Millisecond, "timed out waiting for %s", name)
+	values, err := got()
+	require.NoError(t, err)
+	require.Equal(t, want, values, "unexpected %s values", name)
+}
+
+func expectRunningRequests(t *testing.T, want int) {
+	t.Helper()
+
+	got := func() (int, error) {
+		families, err := crmetrics.Registry.Gather()
+		if err != nil {
+			return 0, err
+		}
+		total := 0
+		for _, family := range families {
+			if family.GetName() != "llm_d_epp_request_running" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				labels := make(map[string]string, len(metric.GetLabel()))
+				for _, label := range metric.GetLabel() {
+					labels[label.GetName()] = label.GetValue()
+				}
+				if labels["target_model_name"] == modelMyModelTarget {
+					total += int(metric.GetGauge().GetValue())
+				}
+			}
+		}
+		return total, nil
+	}
+
+	assert.Eventually(t, func() bool {
+		value, err := got()
+		return err == nil && value == want
+	}, 2*time.Second, 50*time.Millisecond, "timed out waiting for running requests")
+	value, err := got()
+	require.NoError(t, err)
+	require.Equal(t, want, value, "unexpected running requests")
+}
+
+func runningRequestMetric(value int) string {
 	return eppharness.CleanMetric(fmt.Sprintf(`
 # HELP llm_d_epp_request_running [ALPHA] Current number of active running requests.
 # TYPE llm_d_epp_request_running gauge
 llm_d_epp_request_running{api_surface="unknown",fairness_id="default-flow",model_name=%q,priority="0",target_model_name=%q} %d
-`, model, target, value))
+`, modelMyModelTarget, modelMyModelTarget, value))
 }
 
 const imagesEditsBoundary = "imagesEditsBoundary"
