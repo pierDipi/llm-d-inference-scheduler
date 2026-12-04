@@ -409,6 +409,11 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	}
 
 	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
+	if reqCtx.WebSocket {
+		endpointCandidates = slices.DeleteFunc(endpointCandidates, func(endpoint fwkdl.Endpoint) bool {
+			return !decodeCapableEndpoint(endpoint)
+		})
+	}
 	if len(endpointCandidates) == 0 {
 		return reqCtx, errcommon.Error{
 			Code:    errcommon.ServiceUnavailable,

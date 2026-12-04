@@ -88,6 +88,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/vllmhttp"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentidentity"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/requestheader/agentlineage"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
 	sessionaffinityfilter "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/sessionaffinity"
 	sessionaffinityscorer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/sessionaffinity"
 	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
@@ -2705,6 +2706,49 @@ func TestGetRandomDecodeEndpoint(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDirector_HandleRequest_WebSocketFiltersDecodeEndpoints(t *testing.T) {
+	t.Parallel()
+
+	prefill := makeMockEndpoint("pod-prefill", "10.0.0.1")
+	prefill.GetMetadata().Labels = map[string]string{bylabel.RoleLabel: bylabel.RolePrefill}
+	decode := makeMockEndpoint("pod-decode", "10.0.0.2")
+	decode.GetMetadata().Labels = map[string]string{bylabel.RoleLabel: bylabel.RoleDecode}
+	ds := &mockDatastore{pods: []fwkdl.Endpoint{prefill, decode}}
+	scheduler := &websocketRecordingScheduler{}
+	director := NewDirectorWithConfig(ds, scheduler, &mockAdmissionController{}, NewDatastoreEndpointCandidates(ds), NewConfig(), "")
+	reqCtx := &handlers.RequestContext{
+		WebSocket: true,
+		Request: &handlers.Request{
+			ID:      "epp-request-id",
+			Headers: map[string]string{},
+		},
+		RequestReceivedTimestamp: time.Unix(100, 0),
+	}
+
+	got, err := director.HandleRequest(t.Context(), reqCtx, &fwkrequest.InferenceRequestBody{
+		RenderRequest: true,
+		Stream:        true,
+	})
+	require.NoError(t, err)
+	require.Len(t, scheduler.endpoints, 1)
+	assert.Equal(t, "pod-decode", scheduler.endpoints[0].GetMetadata().ID.Name)
+	assert.Equal(t, "pod-decode", got.TargetPod.ID.Name)
+}
+
+type websocketRecordingScheduler struct {
+	endpoints []fwksched.Endpoint
+}
+
+func (s *websocketRecordingScheduler) Schedule(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (*fwksched.SchedulingResult, error) {
+	s.endpoints = append(s.endpoints, endpoints...)
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: endpoints},
+		},
+	}, nil
 }
 
 func TestDirector_ApplyWeightedModelRewrite(t *testing.T) {

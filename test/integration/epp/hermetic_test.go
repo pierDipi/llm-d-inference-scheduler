@@ -19,7 +19,13 @@ limitations under the License.
 package epp
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -32,9 +38,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/testing/protocmp"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/scorer/tokenload"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
 	fwkepp "github.com/llm-d/llm-d-router/test/framework/epp"
 	eppharness "github.com/llm-d/llm-d-router/test/framework/epp/harness"
@@ -316,16 +325,20 @@ dataLayer:
 					wantResponses: nil,
 				},
 				{
-					// The headers frame has no EndOfStream: the upgraded stream stays open with no body.
-					name: "protocol: websocket upgrade routed at header time",
-					requests: fwkepp.ReqRaw(map[string]string{
-						":method":                    "GET",
-						reqcommon.RequestIDHeaderKey: "test-request-id",
-						"connection":                 "Upgrade",
-						"upgrade":                    "websocket",
-					}),
-					pods:          []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
-					wantResponses: fwkepp.NewRequestHeaderResponse("192.168.1.1:8000"),
+					name: "protocol: websocket upgrade forwards frames",
+					requests: append(
+						websocketUpgradeRequests(nil, []byte{0x81, 0x02, 'h', 'i'}),
+						websocketResponseRequests([]byte{0x88, 0x02, 0x03, 0xe8})...,
+					),
+					pods: []eppharness.PodState{eppharness.P(0, 0, 0, "foo")},
+					wantResponses: expectWebSocketRoute(
+						"192.168.1.1:8000",
+						[]byte{0x81, 0x02, 'h', 'i'},
+						[]byte{0x88, 0x02, 0x03, 0xe8},
+					),
+					wantMetrics: map[string]string{
+						"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal("", "", 0)),
+					},
 				},
 
 				// --- Response Processing (Buffering & Streaming) ---
@@ -476,6 +489,517 @@ dataLayer:
 			}
 		})
 	}
+}
+
+func TestWebSocketUpgradeInFlightAccounting(t *testing.T) {
+	configText := `
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: openai-parser
+- type: mock-metrics-source
+- type: core-metrics-extractor
+- type: inflight-load-producer
+- type: token-load-scorer
+- type: max-score-picker
+- type: single-profile-handler
+requestHandler:
+  parsers:
+  - pluginRef: openai-parser
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker
+dataLayer:
+  injectDefaults: false
+  sources:
+  - pluginRef: mock-metrics-source
+`
+	h := eppharness.NewTestHarness(
+		t.Context(),
+		t,
+		eppharness.WithStandardMode(),
+		eppharness.WithConfigText(configText),
+	).WithBaseResources()
+	pods := []eppharness.PodState{eppharness.P(0, 0, 0.1, modelMyModelTarget)}
+	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
+
+	pluginCallsBefore := tokenLoadScorerSampleCount(t)
+	normalResponseBody := `{"normal":"response"}`
+	normalRequests := append(
+		fwkepp.ReqLLM(eppharness.Logger(), "normal request", modelMyModelTarget, modelMyModelTarget),
+		ReqResponseOnly(map[string]string{"content-type": "application/json"}, normalResponseBody)...,
+	)
+	normalRequestBody := normalRequests[1].GetRequestBody().GetBody()
+	normalWantResponses := append(
+		fwkepp.NewRequestBufferedResponse(
+			"192.168.1.1:8000",
+			normalRequestBody,
+			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{Key: "hi", RawValue: []byte("mom")}},
+			&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+				Key:      reqcommon.RequestIDHeaderKey,
+				RawValue: []byte("test-request-id"),
+			}},
+		),
+		ExpectBufferResp(normalResponseBody, "application/json")...,
+	)
+	responses, err := fwkepp.StreamedRequest(t, h.Client, normalRequests, len(normalWantResponses))
+	require.NoError(t, err)
+	require.Empty(t, cmp.Diff(normalWantResponses, responses,
+		protocmp.Transform(),
+		protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {
+			return a.GetHeader().GetKey() < b.GetHeader().GetKey()
+		}),
+		protocmp.SortRepeated(func(a, b string) bool { return a < b }),
+	), "normal HTTP request and response mismatch")
+
+	pluginCallsAfterNormal := tokenLoadScorerSampleCount(t)
+	require.Equal(t, pluginCallsBefore+1, pluginCallsAfterNormal,
+		"the normal request must invoke the configured scheduler scorer")
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_request_total": eppharness.CleanMetric(eppharness.MetricReqTotal(modelMyModelTarget, modelMyModelTarget, 0)),
+	})
+	require.NoError(t, h.Client.CloseSend())
+
+	requestFrame := []byte{0x81, 0x02, 'h', 'i'}
+	upgradeHeaders := map[string]string{
+		":method":                    http.MethodGet,
+		":path":                      "/v1/realtime",
+		reqcommon.RequestIDHeaderKey: "test-request-id",
+		metadata.ModelNameRewriteKey: modelMyModelTarget,
+		"connection":                 "Upgrade",
+		"upgrade":                    "websocket",
+	}
+	websocketClient, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+	require.NoError(t, err)
+	responses, err = fwkepp.StreamedRequest(t, websocketClient, websocketUpgradeRequests(upgradeHeaders, requestFrame), 2)
+	require.NoError(t, err)
+	require.Len(t, responses, 2)
+	require.Equal(t, requestFrame, responses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+
+	pluginCallsAfterWebSocket := tokenLoadScorerSampleCount(t)
+	require.Equal(t, pluginCallsAfterNormal+1, pluginCallsAfterWebSocket,
+		"the WebSocket handshake must invoke the configured scheduler scorer")
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_inflight_requests": inFlightMetric(h.Namespace, 1),
+		"llm_d_epp_inflight_tokens":   inFlightTokenMetric(h.Namespace),
+		"llm_d_epp_request_running":   runningRequestMetric(modelMyModelTarget, modelMyModelTarget, 1),
+		"llm_d_epp_request_total": eppharness.CleanMetric(fmt.Sprintf(`
+# HELP llm_d_epp_request_total [ALPHA] Total number of processed requests.
+# TYPE llm_d_epp_request_total counter
+llm_d_epp_request_total{api_surface="unknown",fairness_id="default-flow",model_name=%q,priority="0",target_model_name=%q} 2
+`, modelMyModelTarget, modelMyModelTarget)),
+	})
+
+	closeFrame := []byte{0x88, 0x02, 0x03, 0xe8}
+	largePayload := make([]byte, 5<<20)
+	for i := range largePayload {
+		largePayload[i] = byte(i)
+	}
+	largeRequestChunks := splitWebSocketFrame(websocketTextFrame(largePayload, true), 64<<10)
+	largeRequestRequests := make([]*extProcPb.ProcessingRequest, 0, len(largeRequestChunks))
+	for _, chunk := range largeRequestChunks {
+		largeRequestRequests = append(largeRequestRequests, websocketRequestBody(chunk))
+	}
+	responses, err = streamWebSocketChunks(t, websocketClient, largeRequestRequests, len(largeRequestChunks))
+	require.NoError(t, err)
+	require.Len(t, responses, len(largeRequestChunks))
+	for i, chunk := range largeRequestChunks {
+		require.Equal(t, chunk,
+			responses[i].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody(),
+			"large request frame chunk %d must be forwarded unchanged", i)
+	}
+	require.Equal(t, pluginCallsAfterWebSocket, tokenLoadScorerSampleCount(t),
+		"WebSocket data frames must not reschedule the session")
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_inflight_requests": inFlightMetric(h.Namespace, 1),
+		"llm_d_epp_inflight_tokens":   inFlightTokenMetric(h.Namespace),
+	})
+
+	largeResponseChunks := splitWebSocketFrame(websocketTextFrame(largePayload, false), 64<<10)
+	responseRequests := websocketResponseRequests(largeResponseChunks...)
+	expectedLargeResponseReplies := expectedWebSocketResponseReplies(largeResponseChunks)
+	responses, err = streamWebSocketChunks(t, websocketClient, responseRequests, expectedLargeResponseReplies)
+	require.NoError(t, err)
+	require.Len(t, responses, expectedLargeResponseReplies)
+	require.NotNil(t, responses[0].GetResponseHeaders())
+	forwardedResponse := make([]byte, 0, len(largeResponseChunks[0])*len(largeResponseChunks))
+	for _, response := range responses {
+		forwardedResponse = append(forwardedResponse,
+			response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()...)
+	}
+	wantResponse := make([]byte, 0, len(forwardedResponse))
+	for _, chunk := range largeResponseChunks {
+		wantResponse = append(wantResponse, chunk...)
+	}
+	require.Equal(t, len(wantResponse), len(forwardedResponse),
+		"the large response stream must preserve its length while the session remains open")
+	require.True(t, bytes.Equal(wantResponse, forwardedResponse),
+		"large response mismatch: got %d bytes, want %d bytes, first difference at byte %d",
+		len(forwardedResponse), len(wantResponse), firstDifference(wantResponse, forwardedResponse))
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_inflight_requests": inFlightMetric(h.Namespace, 1),
+		"llm_d_epp_inflight_tokens":   inFlightTokenMetric(h.Namespace),
+	})
+
+	closeResponses, err := streamWebSocketRequestsUntilClose(t, websocketClient,
+		[]*extProcPb.ProcessingRequest{websocketResponseBody(closeFrame)})
+	require.NoError(t, err)
+	for _, response := range closeResponses {
+		forwardedResponse = append(forwardedResponse,
+			response.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()...)
+	}
+	wantResponse = append(wantResponse, closeFrame...)
+	require.Equal(t, wantResponse, forwardedResponse, "the WebSocket close frame must be forwarded")
+
+	h.ExpectMetrics(map[string]string{
+		"llm_d_epp_inflight_requests": inFlightMetric(h.Namespace, 0),
+		"llm_d_epp_inflight_tokens":   inFlightTokenMetric(h.Namespace),
+		"llm_d_epp_request_running":   runningRequestMetric(modelMyModelTarget, modelMyModelTarget, 0),
+		"llm_d_epp_request_total": eppharness.CleanMetric(fmt.Sprintf(`
+# HELP llm_d_epp_request_total [ALPHA] Total number of processed requests.
+# TYPE llm_d_epp_request_total counter
+llm_d_epp_request_total{api_surface="unknown",fairness_id="default-flow",model_name=%q,priority="0",target_model_name=%q} 2
+`, modelMyModelTarget, modelMyModelTarget)),
+	})
+}
+
+func streamWebSocketRequestsUntilClose(
+	t *testing.T,
+	client extProcPb.ExternalProcessor_ProcessClient,
+	requests []*extProcPb.ProcessingRequest,
+) ([]*extProcPb.ProcessingResponse, error) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	type recvResult struct {
+		responses []*extProcPb.ProcessingResponse
+		err       error
+	}
+	recvCh := make(chan recvResult, 1)
+	go func() {
+		responses := make([]*extProcPb.ProcessingResponse, 0)
+		for {
+			response, err := client.Recv()
+			if err != nil {
+				recvCh <- recvResult{responses: responses, err: err}
+				return
+			}
+			responses = append(responses, response)
+		}
+	}()
+
+	sendCh := make(chan error, 1)
+	go func() {
+		for _, request := range requests {
+			if err := client.Send(request); err != nil {
+				sendCh <- err
+				return
+			}
+		}
+		sendCh <- nil
+	}()
+
+	var responses []*extProcPb.ProcessingResponse
+	var recvErr error
+	recvFinished := false
+	sendFinished := false
+	for !recvFinished || !sendFinished {
+		select {
+		case result := <-recvCh:
+			responses = result.responses
+			recvErr = result.err
+			recvFinished = true
+			recvCh = nil
+		case err := <-sendCh:
+			if err != nil {
+				return nil, err
+			}
+			sendFinished = true
+			sendCh = nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("WebSocket stream did not close after %d responses", len(responses))
+		}
+	}
+	if recvErr != nil && !errors.Is(recvErr, io.EOF) {
+		return nil, recvErr
+	}
+	return responses, nil
+}
+
+func streamWebSocketChunks(
+	t *testing.T,
+	client extProcPb.ExternalProcessor_ProcessClient,
+	requests []*extProcPb.ProcessingRequest,
+	expectedResponses int,
+) ([]*extProcPb.ProcessingResponse, error) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	type recvResult struct {
+		response *extProcPb.ProcessingResponse
+		err      error
+	}
+	recvCh := make(chan recvResult, 1)
+	go func() {
+		for range expectedResponses {
+			response, err := client.Recv()
+			select {
+			case recvCh <- recvResult{response: response, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	sendCh := make(chan error, 1)
+	go func() {
+		for _, request := range requests {
+			if err := client.Send(request); err != nil {
+				sendCh <- err
+				return
+			}
+		}
+		sendCh <- nil
+	}()
+
+	responses := make([]*extProcPb.ProcessingResponse, 0, expectedResponses)
+	for {
+		select {
+		case result := <-recvCh:
+			if result.err != nil {
+				return nil, result.err
+			}
+			responses = append(responses, result.response)
+			if len(responses) == expectedResponses {
+				return responses, nil
+			}
+		case err := <-sendCh:
+			if err != nil {
+				return nil, err
+			}
+			sendCh = nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("received %d of %d WebSocket responses", len(responses), expectedResponses)
+		}
+	}
+}
+
+func tokenLoadScorerSampleCount(t *testing.T) uint64 {
+	t.Helper()
+
+	families, err := crmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_plugin_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			labels := make(map[string]string, len(metric.GetLabel()))
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["plugin_type"] == tokenload.TokenLoadScorerType &&
+				labels["plugin_name"] == tokenload.TokenLoadScorerType {
+				return metric.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return 0
+}
+
+func websocketUpgradeRequests(extraHeaders map[string]string, requestFrame ...[]byte) []*extProcPb.ProcessingRequest {
+	headers := map[string]string{
+		":method":                    http.MethodGet,
+		":path":                      "/v1/realtime",
+		reqcommon.RequestIDHeaderKey: "test-request-id",
+		"connection":                 "Upgrade",
+		"upgrade":                    "websocket",
+	}
+	for key, value := range extraHeaders {
+		headers[key] = value
+	}
+	requests := fwkepp.ReqRaw(headers)
+	for _, frame := range requestFrame {
+		requests = append(requests, &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: frame},
+			},
+		})
+	}
+	return requests
+}
+
+func websocketResponseRequests(chunks ...[]byte) []*extProcPb.ProcessingRequest {
+	requests := ReqResponseOnly(map[string]string{":status": "101"}, string(chunks[0]))
+	requests[len(requests)-1].GetResponseBody().EndOfStream = false
+	for _, chunk := range chunks[1:] {
+		requests = append(requests, websocketResponseBody(chunk))
+	}
+	return requests
+}
+
+func websocketRequestBody(body []byte) *extProcPb.ProcessingRequest {
+	return &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: body},
+		},
+	}
+}
+
+func websocketResponseBody(body []byte) *extProcPb.ProcessingRequest {
+	return &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: body},
+		},
+	}
+}
+
+func expectedWebSocketResponseReplies(chunks [][]byte) int {
+	replies := 1
+	for _, chunk := range chunks {
+		if len(chunk) == 0 {
+			replies++
+			continue
+		}
+		replies += (len(chunk) + envoy.BodyByteLimit - 1) / envoy.BodyByteLimit
+	}
+	return replies
+}
+
+func websocketTextFrame(payload []byte, masked bool) []byte {
+	length := len(payload)
+	headerLen := 2
+	switch {
+	case length < 126:
+	case length <= 0xffff:
+		headerLen += 2
+	default:
+		headerLen += 8
+	}
+	if masked {
+		headerLen += 4
+	}
+
+	frame := make([]byte, headerLen, headerLen+length)
+	frame[0] = 0x81
+	if masked {
+		frame[1] = 0x80
+	} else {
+		frame[1] = 0
+	}
+	switch {
+	case length < 126:
+		frame[1] |= byte(length)
+	case length <= 0xffff:
+		frame[1] |= 126
+		binary.BigEndian.PutUint16(frame[2:], uint16(length))
+	default:
+		frame[1] |= 127
+		binary.BigEndian.PutUint64(frame[2:], uint64(length))
+	}
+	if masked {
+		copy(frame[headerLen-4:], []byte{0x11, 0x22, 0x33, 0x44})
+	}
+	frame = append(frame, payload...)
+	if masked {
+		for i := headerLen; i < len(frame); i++ {
+			frame[i] ^= frame[(i-headerLen)%4+headerLen-4]
+		}
+	}
+	return frame
+}
+
+func splitWebSocketFrame(frame []byte, chunkSize int) [][]byte {
+	chunks := make([][]byte, 0, (len(frame)+chunkSize-1)/chunkSize)
+	for len(frame) > chunkSize {
+		chunks = append(chunks, frame[:chunkSize])
+		frame = frame[chunkSize:]
+	}
+	return append(chunks, frame)
+}
+
+func firstDifference(want, got []byte) int {
+	for i := range want {
+		if i >= len(got) || want[i] != got[i] {
+			return i
+		}
+	}
+	return len(want)
+}
+
+func expectWebSocketRoute(endpoint string, requestFrame, closeFrame []byte) []*extProcPb.ProcessingResponse {
+	responses := fwkepp.NewRequestHeaderResponse(
+		endpoint,
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key:      ":method",
+			RawValue: []byte(http.MethodGet),
+		}},
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key:      ":path",
+			RawValue: []byte("/v1/realtime"),
+		}},
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key:      reqcommon.RequestIDHeaderKey,
+			RawValue: []byte("test-request-id"),
+		}},
+	)
+	responses = append(responses, &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_RequestBody{
+			RequestBody: &extProcPb.BodyResponse{
+				Response: &extProcPb.CommonResponse{
+					BodyMutation: &extProcPb.BodyMutation{
+						Mutation: &extProcPb.BodyMutation_StreamedResponse{
+							StreamedResponse: &extProcPb.StreamedBodyResponse{Body: requestFrame},
+						},
+					},
+				},
+			},
+		},
+	})
+	responses = append(responses, fwkepp.NewResponseHeaders(
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key:      "x-went-into-resp-headers",
+			RawValue: []byte("true"),
+		}},
+		&configPb.HeaderValueOption{Header: &configPb.HeaderValue{
+			Key:      ":status",
+			RawValue: []byte("101"),
+		}},
+	))
+	return append(responses, fwkepp.NewResponseStreamChunk(string(closeFrame), false))
+}
+
+func inFlightMetric(namespace string, value int) string {
+	return eppharness.CleanMetric(fmt.Sprintf(`
+# HELP llm_d_epp_inflight_requests [ALPHA] Current number of in-flight requests per endpoint, as tracked by the in-flight load producer.
+# TYPE llm_d_epp_inflight_requests gauge
+llm_d_epp_inflight_requests{endpoint_name="pod-0-rank-0",fairness_id="default-flow",namespace=%q,priority="0",producer_name="inflight-load-producer"} %d
+`, namespace, value))
+}
+
+func inFlightTokenMetric(namespace string) string {
+	return eppharness.CleanMetric(fmt.Sprintf(`
+# HELP llm_d_epp_inflight_tokens [ALPHA] Current number of in-flight tokens per endpoint (uncached prompt tokens, optionally plus estimated output), as tracked by the in-flight load producer.
+# TYPE llm_d_epp_inflight_tokens gauge
+llm_d_epp_inflight_tokens{endpoint_name="pod-0-rank-0",fairness_id="default-flow",namespace=%q,priority="0",producer_name="inflight-load-producer"} 0
+`, namespace))
+}
+
+func runningRequestMetric(model, target string, value int) string {
+	return eppharness.CleanMetric(fmt.Sprintf(`
+# HELP llm_d_epp_request_running [ALPHA] Current number of active running requests.
+# TYPE llm_d_epp_request_running gauge
+llm_d_epp_request_running{api_surface="unknown",fairness_id="default-flow",model_name=%q,priority="0",target_model_name=%q} %d
+`, model, target, value))
 }
 
 const imagesEditsBoundary = "imagesEditsBoundary"

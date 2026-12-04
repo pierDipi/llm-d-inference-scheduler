@@ -38,8 +38,10 @@ import (
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/tracing"
 	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	fwkrequest "github.com/llm-d/llm-d-router/pkg/epp/framework/common/request"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/metadata"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 	"github.com/llm-d/llm-d-router/pkg/epp/util/request"
 )
 
@@ -63,34 +65,45 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 
 	// Envoy sends the body of a WebSocket upgrade, and then the connection's
 	// frames, with no EndOfStream, so the body-end scheduling trigger never
-	// arrives. Route a GET upgrade now and close the ext_proc stream.
+	// arrives. Schedule the session from its headers and keep the ext_proc
+	// stream open for frame accounting.
 	if isWebSocketUpgrade(req) {
 		// RFC 6455 section 4.1 requires GET. Other methods would carry a body
 		// past admission control.
 		if envoy.ExtractHeaderValue(req, ":method") != http.MethodGet {
 			return errcommon.Error{Code: errcommon.BadRequest, Msg: "WebSocket upgrade requires the GET method"}
 		}
-		// The session needs one pod for its lifetime, and that pod must serve
-		// decode; a prefill-only pod fails every session after the handshake.
-		if err := s.fallbackToEndpoint(ctx, reqCtx, s.director.GetRandomDecodeEndpoint(), 0); err != nil {
+		s.copyRequestHeaders(reqCtx, req)
+		reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
+		reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
+		reqCtx.WebSocket = true
+
+		// A WebSocket session has no HTTP request body. RenderRequest keeps the
+		// normal scheduling profile while preventing payload parsers and token
+		// producers from treating frames or handshake headers as a prompt.
+		body := &fwkrequest.InferenceRequestBody{
+			Model:         reqCtx.TargetModelName,
+			RenderRequest: true,
+			Stream:        true,
+		}
+		var err error
+		reqCtx, err = s.director.HandleRequest(ctx, reqCtx, body)
+		if err != nil {
 			return err
 		}
-		reqCtx.requestState = requestResponseProcessingSkipped
+		if reqCtx.TargetPod == nil {
+			return errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "WebSocket upgrade has no target endpoint"}
+		}
+
+		reqCtx.bodyReceived = true
+		reqCtx.modelServerStreaming = true
+		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)
+		fairnessID, _ := extractFairnessAndPriority(reqCtx)
+		metrics.RecordRequestCounter(reqCtx.IncomingModelName, reqCtx.TargetModelName, reqCtx.apiSurface, fairnessID, reqCtx.Priority)
 		return nil
 	}
 
-	headers := req.RequestHeaders.Headers.Headers
-	reqCtx.Request.clientHeaderNames = make([]string, 0, len(headers))
-	for _, header := range headers {
-		key := strings.ToLower(header.Key)
-		if request.InternalRoutingHeaders.Has(key) {
-			continue
-		}
-		if _, seen := reqCtx.Request.Headers[key]; !seen && !strings.HasPrefix(key, ":") && key != "host" {
-			reqCtx.Request.clientHeaderNames = append(reqCtx.Request.clientHeaderNames, key)
-		}
-		reqCtx.Request.Headers[key] = envoy.GetHeaderValue(header)
-	}
+	s.copyRequestHeaders(reqCtx, req)
 
 	reqCtx.ObjectiveKey, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ObjectiveKey)
 	reqCtx.TargetModelName, _ = metadata.GetLowerCaseHeaderValue(reqCtx.Request.Headers, metadata.ModelNameRewriteKey)
@@ -118,6 +131,21 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 	}
 
 	return nil
+}
+
+func (s *StreamingServer) copyRequestHeaders(reqCtx *RequestContext, req *extProcPb.ProcessingRequest_RequestHeaders) {
+	headers := req.RequestHeaders.Headers.Headers
+	reqCtx.Request.clientHeaderNames = make([]string, 0, len(headers))
+	for _, header := range headers {
+		key := strings.ToLower(header.Key)
+		if request.InternalRoutingHeaders.Has(key) {
+			continue
+		}
+		if _, seen := reqCtx.Request.Headers[key]; !seen && !strings.HasPrefix(key, ":") && key != "host" {
+			reqCtx.Request.clientHeaderNames = append(reqCtx.Request.clientHeaderNames, key)
+		}
+		reqCtx.Request.Headers[key] = envoy.GetHeaderValue(header)
+	}
 }
 
 // isWebSocketUpgrade reports whether req asks to upgrade to WebSocket (RFC 6455
@@ -250,6 +278,11 @@ func (s *StreamingServer) generateHeaders(ctx context.Context, reqCtx *RequestCo
 
 	// Include any non-system-owned headers.
 	for key, value := range reqCtx.Request.Headers {
+		// Envoy already owns the upgrade handshake. Re-sending these headers can
+		// collapse list fields such as Connection into a single value.
+		if reqCtx.WebSocket && (key == "connection" || key == "upgrade" || strings.HasPrefix(key, "sec-websocket-")) {
+			continue
+		}
 		// A hub forwards the client's input-control headers, raw, to the cluster EPP
 		// that reads them: all of them, not only objective and fairness ID. The
 		// cluster EPP resolves the tenant itself. The TTL is forwarded unchanged; a

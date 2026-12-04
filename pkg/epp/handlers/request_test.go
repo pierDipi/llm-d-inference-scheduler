@@ -27,7 +27,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -1222,10 +1221,11 @@ func TestIsWebSocketUpgradeMultiLineHeaders(t *testing.T) {
 	}
 }
 
-func TestHandleRequestHeaders_WebSocketUpgradePicksDecodeEndpoint(t *testing.T) {
+func TestHandleRequestHeaders_WebSocketUpgradeRunsDirector(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &decodePickingDirector{}}
+	director := &websocketAccountingDirector{}
+	server := &StreamingServer{director: director}
 	reqCtx := &RequestContext{
 		Request:  &Request{Headers: make(map[string]string)},
 		Response: &Response{Headers: make(map[string]string)},
@@ -1239,13 +1239,17 @@ func TestHandleRequestHeaders_WebSocketUpgradePicksDecodeEndpoint(t *testing.T) 
 
 	require.NoError(t, err)
 	assert.Equal(t, "1.2.3.4:80", reqCtx.TargetEndpoint,
-		"an upgrade must route through the decode picker, not the plain random pick")
+		"an upgrade must run the request director")
+	assert.True(t, reqCtx.WebSocket)
+	assert.True(t, reqCtx.bodyReceived)
 }
 
-func TestHandleRequestHeaders_WebSocketUpgradeWithoutDecodeEndpoints(t *testing.T) {
+func TestHandleRequestHeaders_WebSocketUpgradeWithoutTargetEndpoint(t *testing.T) {
 	t.Parallel()
 
-	server := &StreamingServer{director: &emptyPoolDirector{}}
+	server := &StreamingServer{director: &websocketAccountingDirector{
+		err: errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "no decode-capable endpoint"},
+	}}
 	reqCtx := &RequestContext{
 		Request:  &Request{Headers: make(map[string]string)},
 		Response: &Response{Headers: make(map[string]string)},
@@ -1261,35 +1265,35 @@ func TestHandleRequestHeaders_WebSocketUpgradeWithoutDecodeEndpoints(t *testing.
 	assert.Empty(t, reqCtx.TargetEndpoint)
 }
 
-func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
+func TestProcessHandlesWebSocketFramesAndAccounting(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stream := &blockingReplayProcessServer{replayProcessServer{ctx: ctx, reqs: []*extProcPb.ProcessingRequest{
+	requestFrame := []byte{0x81, 0x82, 0, 0, 0, 0, 'h', 'i'}
+	responseCloseFrame := []byte{0x88, 0x02, 0x03, 0xe8}
+	director := &websocketAccountingDirector{}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
 		{Request: headersFrame(map[string]string{
 			":method":    http.MethodGet,
 			":path":      "/v1/realtime",
 			"connection": "Upgrade",
 			"upgrade":    "websocket",
 		})},
-		// A WebSocket frame the EPP must never receive.
 		{Request: &extProcPb.ProcessingRequest_RequestBody{
-			RequestBody: &extProcPb.HttpBody{Body: []byte{0x81, 0x82, 0, 0, 0, 0, 'h', 'i'}},
+			RequestBody: &extProcPb.HttpBody{Body: requestFrame},
 		}},
-	}}}
-	server := NewStreamingServer(nil, &mockDirectorRequest{}, nil, 0)
+		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("101")},
+			}}},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: responseCloseFrame},
+		}},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
 
-	done := make(chan error, 1)
-	go func() { done <- server.Process(stream) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Process kept the ext_proc stream open after a WebSocket upgrade")
-	}
-
-	require.Len(t, stream.sentResponses, 1)
+	require.NoError(t, server.Process(stream))
+	require.Len(t, stream.sentResponses, 4)
 	setHeaders := map[string]string{}
 	for _, h := range stream.sentResponses[0].GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
 		setHeaders[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
@@ -1297,6 +1301,75 @@ func TestProcessClosesStreamAfterWebSocketUpgrade(t *testing.T) {
 	assert.Equal(t, "1.2.3.4:80", setHeaders[metadata.DestinationEndpointKey])
 	assert.NotContains(t, setHeaders, "connection")
 	assert.NotContains(t, setHeaders, "upgrade")
+	assert.Equal(t, requestFrame, stream.sentResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	assert.False(t, stream.sentResponses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetEndOfStream())
+	assert.NotNil(t, stream.sentResponses[2].GetResponseHeaders())
+	assert.Equal(t, responseCloseFrame, stream.sentResponses[3].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	assert.False(t, stream.sentResponses[3].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetEndOfStream())
+
+	require.Len(t, director.requestBodies, 1)
+	assert.True(t, director.requestBodies[0].RenderRequest)
+	assert.True(t, director.requestBodies[0].Stream)
+	assert.Equal(t, []bool{false, true}, director.responseEnds,
+		"the session must stay in flight through frames and be released when the close frame is complete")
+}
+
+func TestProcessReleasesWebSocketAccountingWhenExtProcStreamEndsWithoutCloseFrame(t *testing.T) {
+	t.Parallel()
+
+	requestFrame := []byte{0x81, 0x02, 'h', 'i'}
+	responseFrame := []byte{0x81, 0x02, 'o', 'k'}
+	director := &websocketAccountingDirector{}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":    http.MethodGet,
+			":path":      "/v1/realtime",
+			"connection": "Upgrade",
+			"upgrade":    "websocket",
+		})},
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: requestFrame},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("101")},
+			}}},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: responseFrame},
+		}},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
+
+	require.NoError(t, server.Process(stream))
+	assert.Equal(t, []bool{false, true}, director.responseEnds,
+		"an ext_proc disconnect must release in-flight accounting without a WebSocket close frame")
+}
+
+type websocketAccountingDirector struct {
+	Director
+	err           error
+	requestBodies []*fwkrequest.InferenceRequestBody
+	responseEnds  []bool
+}
+
+func (d *websocketAccountingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
+	d.requestBodies = append(d.requestBodies, body)
+	if d.err != nil {
+		return reqCtx, d.err
+	}
+	reqCtx.TargetPod = defaultTestEndpoint()
+	reqCtx.TargetEndpoint = "1.2.3.4:80"
+	return reqCtx, nil
+}
+
+func (d *websocketAccountingDirector) HandleResponseHeader(_ context.Context, reqCtx *RequestContext) *RequestContext {
+	return reqCtx
+}
+
+func (d *websocketAccountingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
+	d.responseEnds = append(d.responseEnds, endOfStream)
+	return reqCtx
 }
 
 type mockDirectorRequest struct {
@@ -1324,16 +1397,6 @@ func defaultTestEndpoint() *datalayer.EndpointMetadata {
 		Address: "1.2.3.4",
 		Port:    "80",
 	}
-}
-
-// decodePickingDirector answers every plain random pick with no endpoint, so a
-// test can tell whether the request path used the decode picker.
-type decodePickingDirector struct {
-	mockDirectorRequest
-}
-
-func (*decodePickingDirector) GetRandomEndpoint() *datalayer.EndpointMetadata {
-	return nil
 }
 
 // Attribution must be established from the incoming headers before the Director

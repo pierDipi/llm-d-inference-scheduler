@@ -1,0 +1,16 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: openai-parser
+- type: inflight-load-producer
+- type: token-load-scorer
+- type: max-score-picker
+- type: single-profile-handler
+requestHandler:
+  parsers:
+  - pluginRef: openai-parser
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: token-load-scorer
+  - pluginRef: max-score-picker

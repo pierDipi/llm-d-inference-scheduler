@@ -36,6 +36,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
 ARG COMMIT_SHA=unknown
 ARG BUILD_REF
 ARG LDFLAGS="-s -w"
+
+# Test backend for the WebSocket E2E suite. It is kept in the EPP image so the
+# suite does not need another container image.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    -ldflags="${LDFLAGS}" \
+    -o bin/websocket-echo cmd/websocket-echo/main.go
+
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -ldflags="${LDFLAGS} -X github.com/llm-d/llm-d-router/version.CommitSHA=${COMMIT_SHA} -X github.com/llm-d/llm-d-router/version.BuildRef=${BUILD_REF}" \
     -o bin/epp cmd/epp/main.go
@@ -45,6 +52,7 @@ FROM ${BASE_IMAGE}
 
 WORKDIR /
 
+COPY --from=go-builder /workspace/bin/websocket-echo /app/websocket-echo
 COPY --from=go-builder /workspace/bin/epp /app/epp
 
 USER 65532:65532

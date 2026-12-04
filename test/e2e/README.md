@@ -149,3 +149,9 @@ With the suite's images and builder environment prepared, select them with:
 ```sh
 ginkgo run --procs=1 --focus='Messages API' ./test/e2e
 ```
+
+The `WebSocket ext_proc` spec verifies raw RFC 6455 frame forwarding through the
+chart-rendered Envoy configuration and checks scheduler and in-flight accounting.
+See [WebSocket ext_proc validation](../docs/websocket-extproc-validation.md)
+for the validated topology, receiver configuration, reproduction commands, and
+expected metrics.

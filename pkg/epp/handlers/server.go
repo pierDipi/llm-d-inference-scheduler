@@ -197,6 +197,9 @@ func (s *StreamingServer) SetForwardInputControlHeaders(forward bool) {
 type RequestContext struct {
 	TargetPod      *fwkdl.EndpointMetadata
 	TargetEndpoint string
+	// WebSocket marks an upgraded connection scheduled from its handshake. Its
+	// request and response bodies are forwarded as raw RFC 6455 frames.
+	WebSocket bool
 	// TargetEndpointScores maps endpoint address to the scheduler's score for it, covering
 	// every endpoint the primary profile scored rather than only those in TargetEndpoint.
 	// Nil when the primary profile ran no scorers.
@@ -723,6 +726,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 	var requestEnded bool
 	var respBody []byte
 	var evictionRequestID string
+	var requestCloseWatcher websocketCloseWatcher
+	var responseCloseWatcher websocketCloseWatcher
+	var responseWebSocketClosed bool
 
 	// Start a single reader goroutine for the lifetime of the stream.
 	// Using an unbuffered handoff bounds in-flight decoded chunks to one per stream
@@ -889,14 +895,37 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				stopBodyTimer()
 			}
 			err = s.HandleRequestHeaders(ctx, reqCtx, v)
+			if err == nil && reqCtx.WebSocket {
+				// The handshake is the scheduling input. Frame lifetime is accounted
+				// separately, so the finite-request-body timer does not apply.
+				stopBodyTimer()
+				recordRequestProcessing()
+			}
 		case *extProcPb.ProcessingRequest_RequestBody, *extProcPb.ProcessingRequest_RequestTrailers:
+			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
+			trailers := req.GetRequestTrailers() != nil
+			chunk := req.GetRequestBody().GetBody()
+			if reqCtx.WebSocket {
+				if trailers {
+					err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request trailers on WebSocket stream"}
+					break
+				}
+				closed := requestCloseWatcher.observe(chunk)
+				if closed {
+					s.finishWebSocketResponse(ctx, reqCtx)
+				}
+				if sendErr := srv.Send(websocketRequestBodyResponse(chunk, req.GetRequestBody().GetEndOfStream())); sendErr != nil {
+					return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", sendErr)
+				}
+				if closed {
+					return nil
+				}
+				continue
+			}
 			if requestEnded {
 				err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request message after end of body"}
 				break
 			}
-			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
-			trailers := req.GetRequestTrailers() != nil
-			chunk := req.GetRequestBody().GetBody()
 			loggerTrace.Info("Incoming body chunk", "EoS", req.GetRequestBody().GetEndOfStream(), "trailers", trailers)
 			if buf == nil {
 				buf = s.bufferPool.Get().(*bytes.Buffer)
@@ -1114,6 +1143,19 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			endOfStream := v.ResponseBody.EndOfStream
 			chunk := v.ResponseBody.Body
 
+			if reqCtx.WebSocket {
+				closed := responseCloseWatcher.observe(chunk)
+				responseWebSocketClosed = closed
+				if len(chunk) > 0 {
+					s.director.HandleResponseBody(ctx, reqCtx, false)
+				}
+				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
+				if closed {
+					s.finishWebSocketResponse(ctx, reqCtx)
+				}
+				break
+			}
+
 			if reqCtx.modelServerStreaming {
 				upstreamChunk := chunk
 				respBodyStart := time.Now()
@@ -1171,6 +1213,9 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		loggerTrace.Info("checking", "request state", reqCtx.requestState)
 		if err := reqCtx.updateStateAndSendIfNeeded(srv, logger, span); err != nil {
 			return err
+		}
+		if responseWebSocketClosed {
+			return nil
 		}
 		if reqCtx.requestState == bodyRequestResponsesComplete {
 			releaseBody()
@@ -1449,6 +1494,12 @@ func (r *RequestContext) updateStateAndSendIfNeeded(srv extProcPb.ExternalProces
 		// Dump the response so a new stream message can begin
 		r.reqBodyResp = nil
 		r.releaseRequestBody()
+	}
+	if r.WebSocket && r.requestState == headerRequestResponseComplete {
+		fairnessID, priority := extractFairnessAndPriority(r)
+		metrics.IncRunningRequests(r.IncomingModelName, r.TargetModelName, r.apiSurface, fairnessID, priority)
+		r.requestRunning = true
+		r.requestState = bodyRequestResponsesComplete
 	}
 	if r.requestState == responseReceived && r.respHeaderResp != nil {
 		loggerTrace.Info("Sending response header response", "obj", r.respHeaderResp)

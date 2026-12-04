@@ -26,6 +26,12 @@ import (
 //go:embed testdata/configs/simple.yaml
 var simpleConfig string
 
+// websocketConfig enables the scheduler plugins whose WebSocket lifecycle is
+// verified by the E2E suite.
+//
+//go:embed testdata/configs/websocket.yaml
+var websocketConfig string
+
 // modelRolloutConfig adds models-responder, which screens requests by the model
 // lists the Pods report.
 //
