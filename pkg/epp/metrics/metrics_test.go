@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -579,6 +580,49 @@ func TestRunningRequestsMetrics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWebSocketMetrics(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+
+	const (
+		model  = "model"
+		target = "target"
+		tenant = "tenant"
+	)
+	labels := []string{model, target, tenant, "0", reqcommon.APISurfaceUnknown.String()}
+	received := time.Now()
+
+	RecordWebSocketSession(model, target, reqcommon.APISurfaceUnknown, tenant, "0")
+	IncWebSocketSessions(model, target, reqcommon.APISurfaceUnknown, tenant, "0")
+	require.Equal(t, 1.0, promtestutil.ToFloat64(llmdWebSocketSessions.WithLabelValues(labels...)))
+	require.Equal(t, 1.0, promtestutil.ToFloat64(llmdWebSocketActiveSessions.WithLabelValues(labels...)))
+
+	require.True(t, RecordWebSocketSessionDuration(context.Background(), model, target,
+		reqcommon.APISurfaceUnknown, tenant, "0", received, received.Add(time.Second)))
+	require.True(t, RecordWebSocketFirstFrameLatency(context.Background(), model, target,
+		reqcommon.APISurfaceUnknown, tenant, "0", received, received.Add(time.Millisecond)))
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdWebSocketSessionDuration))
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdWebSocketFirstFrameLatency))
+
+	RecordWebSocketFrames(model, target, reqcommon.APISurfaceUnknown, tenant, "0",
+		WebSocketDirectionRequest, 2)
+	RecordWebSocketFrameBytes(context.Background(), model, target, reqcommon.APISurfaceUnknown,
+		tenant, "0", WebSocketDirectionRequest, 4096)
+	require.Equal(t, 2.0, promtestutil.ToFloat64(llmdWebSocketFrames.WithLabelValues(
+		append(slices.Clone(labels), WebSocketDirectionRequest)...,
+	)))
+	require.Equal(t, 1, promtestutil.CollectAndCount(llmdWebSocketFrameBytes))
+
+	RecordWebSocketClose(model, target, reqcommon.APISurfaceUnknown, tenant, "0",
+		WebSocketDirectionResponse, "normal")
+	require.Equal(t, 1.0, promtestutil.ToFloat64(llmdWebSocketClose.WithLabelValues(
+		append(slices.Clone(labels), WebSocketDirectionResponse, "normal")...,
+	)))
+
+	DecWebSocketSessions(model, target, reqcommon.APISurfaceUnknown, tenant, "0")
+	require.Zero(t, promtestutil.ToFloat64(llmdWebSocketActiveSessions.WithLabelValues(labels...)))
 }
 
 func TestInferencePoolMetrics(t *testing.T) {

@@ -66,6 +66,8 @@ const (
 	LLMDEPPFilterStickyEndpointsKey = attribute.Key("llm_d.epp.filter.sticky_endpoints")
 	// LLMDEPPFilterTTFTPenaltyMsKey: The TTFT penalty the load gate measured, in milliseconds.
 	LLMDEPPFilterTTFTPenaltyMsKey = attribute.Key("llm_d.epp.filter.ttft_penalty_ms")
+	// LLMDEPPNetworkProtocolKey: The application protocol carried by the request.
+	LLMDEPPNetworkProtocolKey = attribute.Key("llm_d.epp.network.protocol")
 	// LLMDEPPPDDisaggregationUsedKey: Whether PD disaggregation was used.
 	LLMDEPPPDDisaggregationUsedKey = attribute.Key("llm_d.epp.pd.disaggregation_used")
 	// LLMDEPPPDPrefillPodAddressKey: Selected prefill pod address.
@@ -387,6 +389,11 @@ func LLMDEPPFilterStickyEndpoints(value int) attribute.KeyValue {
 // LLMDEPPFilterTTFTPenaltyMs: The TTFT penalty the load gate measured, in milliseconds.
 func LLMDEPPFilterTTFTPenaltyMs(value float64) attribute.KeyValue {
 	return LLMDEPPFilterTTFTPenaltyMsKey.Float64(value)
+}
+
+// LLMDEPPNetworkProtocol: The application protocol carried by the request.
+func LLMDEPPNetworkProtocol(value string) attribute.KeyValue {
+	return LLMDEPPNetworkProtocolKey.String(value)
 }
 
 // LLMDEPPPDDisaggregationUsed: Whether PD disaggregation was used.

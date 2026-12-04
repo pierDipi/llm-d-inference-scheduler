@@ -95,6 +95,7 @@ func (s *StreamingServer) HandleRequestHeaders(ctx context.Context, reqCtx *Requ
 			return errcommon.Error{Code: errcommon.ServiceUnavailable, Msg: "WebSocket upgrade has no target endpoint"}
 		}
 
+		recordWebSocketSessionStart(reqCtx)
 		reqCtx.bodyReceived = true
 		reqCtx.modelServerStreaming = true
 		reqCtx.reqHeaderResp = s.generateRequestHeaderResponse(ctx, reqCtx)

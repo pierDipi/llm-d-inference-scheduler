@@ -89,11 +89,15 @@ EPP applies these WebSocket semantics:
 4. It supplies an empty rendered streaming request body, so model and
    objective routing remain active while WebSocket frames are not parsed as an
    HTTP prompt.
-5. It forwards request and response frame bytes unchanged.
+5. It forwards request and response frame bytes unchanged and splits each
+   returned mutation at the 62,000-byte streamed-chunk limit used by the shared
+   Envoy body helpers.
 6. It reassembles RFC 6455 frame headers across arbitrary body chunk
    boundaries and detects a complete close frame in either direction.
-7. It releases in-flight request accounting on close or `ext_proc`
-   cancellation.
+7. It treats response `EndOfStream` as terminal even when no RFC 6455 close
+   frame was observed.
+8. It releases in-flight request accounting on a close frame, response
+   `EndOfStream`, or `ext_proc` cancellation.
 
 This validation covers request-count and endpoint-load accounting. It does not
 infer token counts from WebSocket messages. `llm_d_epp_inflight_tokens` remains
@@ -203,6 +207,7 @@ The focused E2E spec verifies:
 | Handshake scheduling | `token-load-scorer` count increases by one |
 | Small frame | Client payload is echoed byte-for-byte |
 | 5 MiB frame | Client payload is echoed byte-for-byte |
+| Request re-chunking | Every returned request-body mutation is at most 62,000 bytes and the concatenated bytes match the input |
 | Frame rescheduling | Scorer count does not change for data frames |
 | Open-session request accounting | `llm_d_epp_inflight_requests` is `1` |
 | Open-session token accounting | `llm_d_epp_inflight_tokens` is `0` |
@@ -238,7 +243,7 @@ Run the focused hermetic `ext_proc` tests:
 
 ```sh
 make test-integration-hermetic \
-  PATTERN='TestWebSocket(UpgradeInFlightAccounting|RealtimeRequestShapes|ConcurrentInFlightAccounting|HandshakeUsesTokenLoadScorer)'
+  PATTERN='TestWebSocket(UpgradeInFlightAccounting|RealtimeRequestShapes|ConcurrentInFlightAccounting|HandshakeUsesTokenLoadScorer|FullDuplexInterleaving)'
 ```
 
 These tests drive EPP's gRPC server directly.
@@ -248,6 +253,7 @@ These tests drive EPP's gRPC server directly.
 | `TestWebSocketUpgradeInFlightAccounting` | Normal HTTP handling, one scorer invocation for the handshake, masked and unmasked 5 MiB frames, arbitrary chunk boundaries, response re-chunking, byte preservation, and accounting release |
 | `TestWebSocketRealtimeRequestShapes` | Valid Omni realtime JSON events, 128 KiB binary audio, fragmented text with an interleaved control frame, invalid JSON, empty text, and interleaved text and binary frames are forwarded byte-for-byte without rescheduling |
 | `TestWebSocketConcurrentInFlightAccounting` | Three simultaneous sessions count as three in-flight and running requests, data frames do not reschedule, and each session releases independently on close |
+| `TestWebSocketFullDuplexInterleaving` | Request-body, response-headers, and response-body messages arrive interleaved after the upgrade; both directions preserve byte order and accounting closes once |
 | `TestWebSocketHandshakeUsesTokenLoadScorer` | A normal streaming request contributes 256 in-flight tokens to one of two endpoints, and the WebSocket handshake selects the other endpoint while contributing zero tokens |
 
 The realtime shape matrix checks transport and accounting invariance. EPP does

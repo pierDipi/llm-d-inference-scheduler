@@ -603,14 +603,18 @@ llm_d_epp_request_total{api_surface="unknown",fairness_id="default-flow",model_n
 	for _, chunk := range largeRequestChunks {
 		largeRequestRequests = append(largeRequestRequests, websocketRequestBody(chunk))
 	}
-	responses, err = streamWebSocketChunks(t, websocketClient, largeRequestRequests, len(largeRequestChunks))
+	expectedLargeRequestReplies := expectedWebSocketBodyReplies(largeRequestChunks)
+	responses, err = streamWebSocketChunks(t, websocketClient, largeRequestRequests, expectedLargeRequestReplies)
 	require.NoError(t, err)
-	require.Len(t, responses, len(largeRequestChunks))
-	for i, chunk := range largeRequestChunks {
-		require.Equal(t, chunk,
-			responses[i].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody(),
-			"large request frame chunk %d must be forwarded unchanged", i)
+	require.Len(t, responses, expectedLargeRequestReplies)
+	forwardedRequest := flattenWebSocketRequestBodyResponses(responses)
+	for _, response := range responses {
+		require.LessOrEqual(t,
+			len(response.GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()),
+			envoy.BodyByteLimit, "large request forwarding must respect Envoy's streamed-chunk limit")
 	}
+	require.True(t, bytes.Equal(joinWebSocketChunks(largeRequestChunks), forwardedRequest),
+		"the large request stream must be forwarded byte-for-byte after re-chunking")
 	require.Equal(t, pluginCallsAfterWebSocket, tokenLoadScorerSampleCount(t),
 		"WebSocket data frames must not reschedule the session")
 	h.ExpectMetrics(map[string]string{
@@ -784,15 +788,19 @@ func TestWebSocketRealtimeRequestShapes(t *testing.T) {
 			client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
 			require.NoError(t, err)
 
+			expectedRequestReplies := expectedWebSocketBodyReplies(requestChunks)
 			responses, err := fwkepp.StreamedRequest(
-				t, client, websocketUpgradeRequests(upgradeHeaders, requestChunks...), 1+len(requestChunks))
+				t, client, websocketUpgradeRequests(upgradeHeaders, requestChunks...), 1+expectedRequestReplies)
 			require.NoError(t, err)
-			require.Len(t, responses, 1+len(requestChunks))
-			for j, chunk := range requestChunks {
-				require.Equal(t, chunk,
-					responses[j+1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody(),
-					"client frame chunk %d must be forwarded unchanged", j)
+			require.Len(t, responses, 1+expectedRequestReplies)
+			forwardedRequest := flattenWebSocketRequestBodyResponses(responses[1:])
+			for _, response := range responses[1:] {
+				require.LessOrEqual(t,
+					len(response.GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()),
+					envoy.BodyByteLimit, "client frame forwarding must respect Envoy's streamed-chunk limit")
 			}
+			require.True(t, bytes.Equal(joinWebSocketChunks(requestChunks), forwardedRequest),
+				"client frames must be forwarded byte-for-byte after re-chunking")
 
 			require.Equal(t, scorerCallsBefore+1, tokenLoadScorerSampleCount(t),
 				"the WebSocket handshake must invoke the scheduler once")
@@ -920,6 +928,62 @@ func TestWebSocketConcurrentInFlightAccounting(t *testing.T) {
 	h.ExpectMetrics(map[string]string{
 		"llm_d_epp_request_running": runningRequestMetric(0),
 	})
+}
+
+func TestWebSocketFullDuplexInterleaving(t *testing.T) {
+	h := eppharness.NewTestHarness(
+		t.Context(),
+		t,
+		eppharness.WithStandardMode(),
+		eppharness.WithConfigText(websocketSchedulerConfig),
+	).WithBaseResources()
+	pods := []eppharness.PodState{eppharness.P(0, 0, 0.1, modelMyModelTarget)}
+	h.WithPods(pods).WaitForSync(len(pods), modelMyModel).WaitForMetricsDelivery()
+
+	clientFrame1 := websocketTextFrame([]byte(`{"type":"input_audio_buffer.append"}`), true)
+	serverFrame1 := websocketTextFrame([]byte(`{"type":"input_audio_buffer.committed"}`), false)
+	clientFrame2 := websocketFrame(true, 0x2, []byte{0x00, 0x01, 0x02}, true)
+	serverClose := websocketCloseFrame()
+	scorerCallsBefore := tokenLoadScorerSampleCount(t)
+
+	client, err := extProcPb.NewExternalProcessorClient(h.GRPCConn()).Process(t.Context())
+	require.NoError(t, err)
+	requests := websocketUpgradeRequests(map[string]string{
+		reqcommon.RequestIDHeaderKey: "websocket-full-duplex",
+		metadata.ModelNameRewriteKey: modelMyModelTarget,
+	}, clientFrame1)
+	requests = append(requests,
+		&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("101")},
+			}}},
+		}},
+		websocketResponseBody(serverFrame1),
+		websocketRequestBody(clientFrame2),
+		websocketResponseBody(serverClose),
+	)
+
+	responses, err := fwkepp.StreamedRequest(t, client, requests, 6)
+	require.NoError(t, err)
+	require.Len(t, responses, 6)
+	require.NotNil(t, responses[0].GetRequestHeaders())
+	require.Equal(t, clientFrame1,
+		responses[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	require.NotNil(t, responses[2].GetResponseHeaders())
+	require.Equal(t, serverFrame1,
+		responses[3].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	require.Equal(t, clientFrame2,
+		responses[4].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	require.Equal(t, serverClose,
+		responses[5].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+
+	require.Equal(t, scorerCallsBefore+1, tokenLoadScorerSampleCount(t),
+		"interleaved frames must not reschedule the WebSocket session")
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_requests",
+		map[string]int{"pod-0-rank-0": 0})
+	expectInFlightMetrics(t, h, "llm_d_epp_inflight_tokens",
+		map[string]int{"pod-0-rank-0": 0})
+	expectRunningRequests(t, 0)
 }
 
 func TestWebSocketHandshakeUsesTokenLoadScorer(t *testing.T) {
@@ -1224,7 +1288,11 @@ func websocketResponseBody(body []byte) *extProcPb.ProcessingRequest {
 }
 
 func expectedWebSocketResponseReplies(chunks [][]byte) int {
-	replies := 1
+	return 1 + expectedWebSocketBodyReplies(chunks)
+}
+
+func expectedWebSocketBodyReplies(chunks [][]byte) int {
+	replies := 0
 	for _, chunk := range chunks {
 		if len(chunk) == 0 {
 			replies++
@@ -1233,6 +1301,15 @@ func expectedWebSocketResponseReplies(chunks [][]byte) int {
 		replies += (len(chunk) + envoy.BodyByteLimit - 1) / envoy.BodyByteLimit
 	}
 	return replies
+}
+
+func flattenWebSocketRequestBodyResponses(responses []*extProcPb.ProcessingResponse) []byte {
+	var forwarded []byte
+	for _, response := range responses {
+		forwarded = append(forwarded,
+			response.GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()...)
+	}
+	return forwarded
 }
 
 func websocketCloseFrame() []byte {

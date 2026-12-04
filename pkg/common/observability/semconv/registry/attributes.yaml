@@ -141,6 +141,13 @@ groups:
         stability: development
         annotations:
           go.name: LLMDEPPFilterTTFTPenaltyMs
+      - id: llm_d.epp.network.protocol
+        type: string
+        brief: "The application protocol carried by the request."
+        stability: development
+        examples: ["websocket"]
+        annotations:
+          go.name: LLMDEPPNetworkProtocol
       - id: llm_d.epp.pd.disaggregation_used
         type: boolean
         brief: "Whether PD disaggregation was used."

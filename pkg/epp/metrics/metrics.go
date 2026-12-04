@@ -106,6 +106,13 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdBodyFieldsSanitizedTotal)
 		metrics.Registry.MustRegister(llmdRequestLatencies)
 		metrics.Registry.MustRegister(llmdRequestSizes)
+		metrics.Registry.MustRegister(llmdWebSocketSessions)
+		metrics.Registry.MustRegister(llmdWebSocketActiveSessions)
+		metrics.Registry.MustRegister(llmdWebSocketSessionDuration)
+		metrics.Registry.MustRegister(llmdWebSocketFirstFrameLatency)
+		metrics.Registry.MustRegister(llmdWebSocketFrames)
+		metrics.Registry.MustRegister(llmdWebSocketFrameBytes)
+		metrics.Registry.MustRegister(llmdWebSocketClose)
 		metrics.Registry.MustRegister(llmdRequestBodyBufferedBytes)
 		metrics.Registry.MustRegister(llmdRequestBodyBudgetRejections)
 		metrics.Registry.MustRegister(llmdResponseSizes)
@@ -187,6 +194,13 @@ func Reset() {
 	llmdBodyFieldsSanitizedTotal.Reset()
 	llmdRequestLatencies.Reset()
 	llmdRequestSizes.Reset()
+	llmdWebSocketSessions.Reset()
+	llmdWebSocketActiveSessions.Reset()
+	llmdWebSocketSessionDuration.Reset()
+	llmdWebSocketFirstFrameLatency.Reset()
+	llmdWebSocketFrames.Reset()
+	llmdWebSocketFrameBytes.Reset()
+	llmdWebSocketClose.Reset()
 	llmdResponseSizes.Reset()
 	llmdInputTokens.Reset()
 	llmdOutputTokens.Reset()
@@ -306,6 +320,93 @@ func RecordRequestSizes(modelName, targetModelName string, apiSurface reqcommon.
 	modelName, targetModelName = boundModels(modelName, targetModelName)
 	fairnessID = boundFairnessID(fairnessID)
 	llmdRequestSizes.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Observe(float64(reqSize))
+}
+
+// Directions for WebSocket frame and close metrics.
+const (
+	WebSocketDirectionRequest  = "request"
+	WebSocketDirectionResponse = "response"
+)
+
+// RecordWebSocketSession counts a scheduled WebSocket session.
+func RecordWebSocketSession(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) {
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	llmdWebSocketSessions.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Inc()
+}
+
+// IncWebSocketSessions increases the active WebSocket session gauge.
+func IncWebSocketSessions(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) {
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	llmdWebSocketActiveSessions.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Inc()
+}
+
+// DecWebSocketSessions decreases the active WebSocket session gauge.
+func DecWebSocketSessions(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string) {
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	llmdWebSocketActiveSessions.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()).Dec()
+}
+
+// RecordWebSocketSessionDuration records the duration of a completed WebSocket session.
+func RecordWebSocketSessionDuration(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, received, complete time.Time) bool {
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	if !complete.After(received) {
+		log.FromContext(ctx).V(logutil.DEFAULT).Error(nil, "WebSocket session latency values are invalid",
+			"modelName", modelName, "targetModelName", targetModelName, "completeTime", complete, "receivedTime", received)
+		return false
+	}
+	metricsutil.ObserveWithTraceExemplar(ctx,
+		llmdWebSocketSessionDuration.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()),
+		complete.Sub(received).Seconds())
+	return true
+}
+
+// RecordWebSocketFirstFrameLatency records the time until the first response body bytes.
+func RecordWebSocketFirstFrameLatency(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority string, received, firstFrame time.Time) bool {
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	if firstFrame.IsZero() || !firstFrame.After(received) {
+		log.FromContext(ctx).V(logutil.DEFAULT).Error(nil, "WebSocket first-frame latency values are invalid",
+			"modelName", modelName, "targetModelName", targetModelName, "firstFrameTime", firstFrame, "receivedTime", received)
+		return false
+	}
+	metricsutil.ObserveWithTraceExemplar(ctx,
+		llmdWebSocketFirstFrameLatency.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String()),
+		firstFrame.Sub(received).Seconds())
+	return true
+}
+
+// RecordWebSocketFrames counts complete RFC 6455 frames by direction.
+func RecordWebSocketFrames(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority, direction string, frames int) {
+	if frames <= 0 {
+		return
+	}
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	llmdWebSocketFrames.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), direction).
+		Add(float64(frames))
+}
+
+// RecordWebSocketFrameBytes records the body bytes observed in one HttpBody chunk.
+func RecordWebSocketFrameBytes(ctx context.Context, modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority, direction string, byteCount int) {
+	if byteCount <= 0 {
+		return
+	}
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	metricsutil.ObserveWithTraceExemplar(ctx,
+		llmdWebSocketFrameBytes.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), direction),
+		float64(byteCount))
+}
+
+// RecordWebSocketClose counts a WebSocket session ending by direction and close status.
+func RecordWebSocketClose(modelName, targetModelName string, apiSurface reqcommon.APISurface, fairnessID, priority, direction, closeCode string) {
+	modelName, targetModelName = boundModels(modelName, targetModelName)
+	fairnessID = boundFairnessID(fairnessID)
+	llmdWebSocketClose.WithLabelValues(modelName, targetModelName, fairnessID, priority, apiSurface.String(), direction, closeCode).Inc()
 }
 
 // RecordRequestLatencies records duration of request.

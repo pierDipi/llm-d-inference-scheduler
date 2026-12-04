@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
@@ -539,6 +541,51 @@ func TestRequestBodyTimeout(t *testing.T) {
 		stream := &stallingProcessServer{replayProcessServer: replayProcessServer{ctx: ctx, reqs: []*extProcPb.ProcessingRequest{headers}}}
 		require.ErrorIs(t, server.Process(stream), context.DeadlineExceeded)
 		require.Zero(t, immediateStatus(stream.sentResponses))
+	})
+
+	t.Run("idle upgraded WebSocket is not bounded", func(t *testing.T) {
+		metrics.Register()
+		metrics.Reset()
+		t.Cleanup(metrics.Reset)
+
+		director := &websocketAccountingDirector{}
+		server := newBudgetTestServer(t, director, 1024)
+		server.SetRequestBodyTimeout(timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*timeout)
+		defer cancel()
+		stream := &stallingProcessServer{replayProcessServer: replayProcessServer{
+			ctx: ctx,
+			reqs: []*extProcPb.ProcessingRequest{{Request: headersFrame(map[string]string{
+				":method":    http.MethodGet,
+				":path":      "/v1/realtime",
+				"connection": "Upgrade",
+				"upgrade":    "websocket",
+			})}},
+		}}
+
+		require.ErrorIs(t, server.Process(stream), context.DeadlineExceeded)
+		require.Zero(t, immediateStatus(stream.sentResponses))
+		require.Equal(t, []bool{true}, director.responseEnds,
+			"stream cancellation must release the upgraded WebSocket session")
+
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		foundDuration := false
+		foundClose := false
+		for _, family := range families {
+			switch family.GetName() {
+			case "llm_d_epp_websocket_session_duration_seconds":
+				foundDuration = true
+				require.Len(t, family.GetMetric(), 1)
+				require.Equal(t, uint64(1), family.GetMetric()[0].GetHistogram().GetSampleCount())
+			case "llm_d_epp_websocket_close_total":
+				foundClose = true
+				require.Len(t, family.GetMetric(), 1)
+				require.Equal(t, 1.0, family.GetMetric()[0].GetCounter().GetValue())
+			}
+		}
+		require.True(t, foundDuration, "cancellation must record WebSocket session duration")
+		require.True(t, foundClose, "cancellation must record WebSocket close status")
 	})
 
 	t.Run("disabled when zero", func(t *testing.T) {

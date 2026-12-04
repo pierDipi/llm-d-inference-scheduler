@@ -53,6 +53,7 @@ Custom llm-d router trace attributes.
 | `llm_d.epp.filter.filtered_endpoints` | `int` | The number of endpoints a filter returned. | `LLMDEPPFilterFilteredEndpoints` |
 | `llm_d.epp.filter.sticky_endpoints` | `int` | The number of endpoints meeting the affinity threshold. | `LLMDEPPFilterStickyEndpoints` |
 | `llm_d.epp.filter.ttft_penalty_ms` | `double` | The TTFT penalty the load gate measured, in milliseconds. | `LLMDEPPFilterTTFTPenaltyMs` |
+| `llm_d.epp.network.protocol` | `string` | The application protocol carried by the request. | `LLMDEPPNetworkProtocol` |
 | `llm_d.epp.pd.disaggregation_used` | `boolean` | Whether PD disaggregation was used. | `LLMDEPPPDDisaggregationUsed` |
 | `llm_d.epp.pd.prefill_pod_address` | `string` | Selected prefill pod address. | `LLMDEPPPDPrefillPodAddress` |
 | `llm_d.epp.pd.prefill_pod_port` | `string` | Selected prefill pod port. | `LLMDEPPPDPrefillPodPort` |

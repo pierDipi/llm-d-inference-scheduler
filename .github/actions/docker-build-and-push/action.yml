@@ -37,6 +37,10 @@ inputs:
     required: false
     description: Human-readable build ref embedded via BUILD_REF build arg. Falls back to tag when unset.
     default: ''
+  websocket-echo-enabled:
+    required: false
+    description: Whether to include the WebSocket echo test binary in the EPP image.
+    default: 'false'
   additional-tags:
     required: false
     description: Additional image tags to push
@@ -84,6 +88,7 @@ runs:
           LDFLAGS=-s -w
           COMMIT_SHA=${{ inputs.commit-sha || 'unknown' }}
           BUILD_REF=${{ inputs.build-ref || inputs.tag || 'unknown' }}
+          WEBSOCKET_ECHO_ENABLED=${{ inputs.websocket-echo-enabled }}
         cache-from: type=gha,scope=${{ inputs.image-name }}
         # Export layer caches only on main pushes and registry pushes so PR
         # builds read main's cached layers without uploading blobs per push

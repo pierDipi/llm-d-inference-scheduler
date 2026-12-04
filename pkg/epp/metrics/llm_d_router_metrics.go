@@ -33,6 +33,8 @@ var (
 	modelLabelsWithFairnessPriority      = append(append([]string{}, modelLabels...), "fairness_id", "priority")
 	requestLabelsWithAPISurface          = append(append([]string{}, modelLabelsWithFairnessPriority...), "api_surface")
 	requestLabelsWithAPISurfaceStreaming = append(append([]string{}, requestLabelsWithAPISurface...), "streaming")
+	websocketLabelsWithDirection         = append(append([]string{}, requestLabelsWithAPISurface...), "direction")
+	websocketLabelsWithCloseCode         = append(append([]string{}, websocketLabelsWithDirection...), "close_code")
 )
 
 // --- llm-d Request Metrics ---
@@ -180,6 +182,72 @@ var (
 			Help:      metricsutil.HelpMsgWithStability("Current number of active running requests.", compbasemetrics.ALPHA),
 		},
 		requestLabelsWithAPISurface,
+	)
+
+	llmdWebSocketSessions = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_sessions_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of scheduled WebSocket sessions.", compbasemetrics.ALPHA),
+		},
+		requestLabelsWithAPISurface,
+	)
+
+	llmdWebSocketActiveSessions = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_sessions_active",
+			Help:      metricsutil.HelpMsgWithStability("Current number of active WebSocket sessions.", compbasemetrics.ALPHA),
+		},
+		requestLabelsWithAPISurface,
+	)
+
+	llmdWebSocketSessionDuration = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_session_duration_seconds",
+			Help:      metricsutil.HelpMsgWithStability("WebSocket session duration distribution in seconds.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		requestLabelsWithAPISurface,
+	)
+
+	llmdWebSocketFirstFrameLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_first_frame_latency_seconds",
+			Help:      metricsutil.HelpMsgWithStability("Time from WebSocket request receipt until the first response frame.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.GeneralLatencyBuckets,
+		},
+		requestLabelsWithAPISurface,
+	)
+
+	llmdWebSocketFrames = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_frames_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of complete RFC 6455 frames observed by direction.", compbasemetrics.ALPHA),
+		},
+		websocketLabelsWithDirection,
+	)
+
+	llmdWebSocketFrameBytes = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_frame_bytes",
+			Help:      metricsutil.HelpMsgWithStability("WebSocket body byte distribution per observed HttpBody chunk by direction.", compbasemetrics.ALPHA),
+			Buckets:   metricsutil.RequestSizeBuckets,
+		},
+		websocketLabelsWithDirection,
+	)
+
+	llmdWebSocketClose = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "websocket_close_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of WebSocket session endings by direction and close status.", compbasemetrics.ALPHA),
+		},
+		websocketLabelsWithCloseCode,
 	)
 
 	llmdNormalizedTimePerOutputToken = prometheus.NewHistogramVec(

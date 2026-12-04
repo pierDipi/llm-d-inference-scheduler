@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
+	"github.com/llm-d/llm-d-router/pkg/common/envoy"
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/semconv"
 	"github.com/llm-d/llm-d-router/pkg/common/observability/toolcalling"
@@ -1314,6 +1315,152 @@ func TestProcessHandlesWebSocketFramesAndAccounting(t *testing.T) {
 		"the session must stay in flight through frames and be released when the close frame is complete")
 }
 
+func TestProcessSplitsOversizedWebSocketRequestBody(t *testing.T) {
+	t.Parallel()
+
+	payload := bytes.Repeat([]byte{0x61}, envoy.BodyByteLimit+123)
+	requestFrame := append([]byte{
+		0x81, 0x7f, 0, 0, 0, 0, 0, byte(len(payload) >> 8), byte(len(payload)),
+	}, payload...)
+	director := &websocketAccountingDirector{}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":    http.MethodGet,
+			":path":      "/v1/realtime",
+			"connection": "Upgrade",
+			"upgrade":    "websocket",
+		})},
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: requestFrame},
+		}},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
+
+	require.NoError(t, server.Process(stream))
+	require.Len(t, stream.sentResponses, 3)
+	var forwarded []byte
+	for _, response := range stream.sentResponses[1:] {
+		body := response.GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody()
+		require.LessOrEqual(t, len(body), envoy.BodyByteLimit)
+		forwarded = append(forwarded, body...)
+	}
+	assert.Equal(t, requestFrame, forwarded)
+}
+
+func TestProcessWebSocketResponseEndOfStreamFinalizesWithoutCloseFrame(t *testing.T) {
+	t.Parallel()
+
+	requestFrame := []byte{0x81, 0x02, 'h', 'i'}
+	responseFrame := []byte{0x81, 0x02, 'o', 'k'}
+	director := &websocketAccountingDirector{finalDynamicMetadata: true}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":    http.MethodGet,
+			":path":      "/v1/realtime",
+			"connection": "Upgrade",
+			"upgrade":    "websocket",
+		})},
+		{Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: requestFrame},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("101")},
+			}}},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: responseFrame, EndOfStream: true},
+		}},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
+
+	require.NoError(t, server.Process(stream))
+	require.Len(t, stream.sentResponses, 4)
+	assert.Equal(t, responseFrame, stream.sentResponses[3].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetBody())
+	assert.True(t, stream.sentResponses[3].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse().GetEndOfStream())
+	assert.Equal(t, []bool{false, true}, director.responseEnds,
+		"response EndOfStream without a close frame must run final response processing")
+	require.Equal(t, "true",
+		stream.sentResponses[3].GetDynamicMetadata().GetFields()["websocket"].GetStructValue().GetFields()["final"].GetStringValue())
+}
+
+func TestProcessWebSocketResponseCloseCarriesFinalDynamicMetadata(t *testing.T) {
+	t.Parallel()
+
+	responseCloseFrame := []byte{0x88, 0x02, 0x03, 0xe8}
+	director := &websocketAccountingDirector{finalDynamicMetadata: true}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":    http.MethodGet,
+			":path":      "/v1/realtime",
+			"connection": "Upgrade",
+			"upgrade":    "websocket",
+		})},
+		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":status", RawValue: []byte("101")},
+			}}},
+		}},
+		{Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: responseCloseFrame},
+		}},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
+
+	require.NoError(t, server.Process(stream))
+	require.Len(t, stream.sentResponses, 3)
+	require.Equal(t, "true",
+		stream.sentResponses[2].GetDynamicMetadata().GetFields()["websocket"].GetStructValue().GetFields()["final"].GetStringValue())
+}
+
+func TestProcessRejectsWebSocketRequestTrailers(t *testing.T) {
+	t.Parallel()
+
+	director := &websocketAccountingDirector{}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":    http.MethodGet,
+			":path":      "/v1/realtime",
+			"connection": "Upgrade",
+			"upgrade":    "websocket",
+		})},
+		{Request: &extProcPb.ProcessingRequest_RequestTrailers{
+			RequestTrailers: &extProcPb.HttpTrailers{},
+		}},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
+
+	require.NoError(t, server.Process(stream))
+	require.Len(t, stream.sentResponses, 2)
+	assert.Equal(t, envoyTypePb.StatusCode_BadRequest,
+		stream.sentResponses[1].GetImmediateResponse().GetStatus().GetCode())
+	assert.Equal(t, []bool{true}, director.responseEnds,
+		"the failed WebSocket stream must run response completion exactly once")
+}
+
+func TestProcessWebSocketSpanProtocol(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	useTracerProvider(t, provider)
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+
+	director := &websocketAccountingDirector{}
+	stream := &replayProcessServer{ctx: t.Context(), reqs: []*extProcPb.ProcessingRequest{
+		{Request: headersFrame(map[string]string{
+			":method":    http.MethodGet,
+			":path":      "/v1/realtime",
+			"connection": "Upgrade",
+			"upgrade":    "websocket",
+		})},
+	}}
+	server := NewStreamingServer(nil, director, nil, 0)
+
+	require.NoError(t, server.Process(stream))
+	spans := exporter.GetSpans()
+	require.Len(t, spans, 1)
+	require.Contains(t, spans[0].Attributes, semconv.LLMDEPPNetworkProtocol("websocket"))
+}
+
 func TestProcessReleasesWebSocketAccountingWhenExtProcStreamEndsWithoutCloseFrame(t *testing.T) {
 	t.Parallel()
 
@@ -1348,9 +1495,10 @@ func TestProcessReleasesWebSocketAccountingWhenExtProcStreamEndsWithoutCloseFram
 
 type websocketAccountingDirector struct {
 	Director
-	err           error
-	requestBodies []*fwkrequest.InferenceRequestBody
-	responseEnds  []bool
+	err                  error
+	finalDynamicMetadata bool
+	requestBodies        []*fwkrequest.InferenceRequestBody
+	responseEnds         []bool
 }
 
 func (d *websocketAccountingDirector) HandleRequest(_ context.Context, reqCtx *RequestContext, body *fwkrequest.InferenceRequestBody) (*RequestContext, error) {
@@ -1369,6 +1517,19 @@ func (d *websocketAccountingDirector) HandleResponseHeader(_ context.Context, re
 
 func (d *websocketAccountingDirector) HandleResponseBody(_ context.Context, reqCtx *RequestContext, endOfStream bool) *RequestContext {
 	d.responseEnds = append(d.responseEnds, endOfStream)
+	if endOfStream && d.finalDynamicMetadata {
+		reqCtx.Response.DynamicMetadata = &structpb.Struct{
+			Fields: map[string]*structpb.Value{
+				"websocket": {Kind: &structpb.Value_StructValue{
+					StructValue: &structpb.Struct{
+						Fields: map[string]*structpb.Value{
+							"final": {Kind: &structpb.Value_StringValue{StringValue: "true"}},
+						},
+					},
+				}},
+			},
+		}
+	}
 	return reqCtx
 }
 

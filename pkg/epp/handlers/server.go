@@ -252,6 +252,10 @@ type RequestContext struct {
 	// a gRPC stream by its final status.
 	ResponseGRPCStatus string
 	requestRunning     bool
+	// WebSocket session metrics are separate from token-based request metrics
+	// because EPP forwards RFC 6455 frames without parsing their payloads.
+	websocketSessionActive      bool
+	websocketFirstFrameRecorded bool
 	// bodyReceived is set once the full request body is buffered; only such requests get an outcome.
 	bodyReceived bool
 
@@ -792,6 +796,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 		// panic), force the completion hooks to run.
 		if reqCtx.TargetPod != nil && !reqCtx.responseComplete {
 			reqCtx.TerminationCause = terminationCause(reqCtx, ctx.Err())
+			if reqCtx.WebSocket && reqCtx.responseCompleteTimestamp.IsZero() {
+				reqCtx.responseCompleteTimestamp = time.Now()
+			}
+			s.recordWebSocketSessionEnd(ctx, reqCtx, websocketCloseStatusWithoutFrame(
+				metrics.WebSocketDirectionResponse, reqCtx.TerminationCause))
 			// Use a fresh context as the request context might be canceled (Client Disconnect).
 			// We only need logging from the original context.
 			cleanupCtx := log.IntoContext(context.Background(), logger)
@@ -900,6 +909,11 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 				// separately, so the finite-request-body timer does not apply.
 				stopBodyTimer()
 				recordRequestProcessing()
+				if span.IsRecording() {
+					span.SetAttributes(semconv.LLMDEPPNetworkProtocol("websocket"))
+				}
+				logger = logger.WithValues("protocol", "websocket")
+				ctx = log.IntoContext(ctx, logger)
 			}
 		case *extProcPb.ProcessingRequest_RequestBody, *extProcPb.ProcessingRequest_RequestTrailers:
 			// Request trailers end the body: Envoy then sends the last body chunk without EndOfStream.
@@ -910,14 +924,18 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 					err = errcommon.Error{Code: errcommon.BadRequest, Msg: "unexpected request trailers on WebSocket stream"}
 					break
 				}
-				closed := requestCloseWatcher.observe(chunk)
-				if closed {
-					s.finishWebSocketResponse(ctx, reqCtx)
+				observation := requestCloseWatcher.observe(chunk)
+				recordWebSocketFrames(ctx, reqCtx, metrics.WebSocketDirectionRequest, observation, len(chunk))
+				if observation.closed {
+					s.finishWebSocketResponse(ctx, reqCtx, websocketCloseStatusFromObservation(
+						metrics.WebSocketDirectionRequest, observation))
 				}
-				if sendErr := srv.Send(websocketRequestBodyResponse(chunk, req.GetRequestBody().GetEndOfStream())); sendErr != nil {
-					return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", sendErr)
+				for _, response := range websocketRequestBodyResponses(chunk, req.GetRequestBody().GetEndOfStream()) {
+					if sendErr := srv.Send(response); sendErr != nil {
+						return status.Errorf(codes.Unknown, "failed to send response back to Envoy: %v", sendErr)
+					}
 				}
-				if closed {
+				if observation.closed {
 					return nil
 				}
 				continue
@@ -1144,15 +1162,24 @@ func (s *StreamingServer) Process(srv extProcPb.ExternalProcessor_ProcessServer)
 			chunk := v.ResponseBody.Body
 
 			if reqCtx.WebSocket {
-				closed := responseCloseWatcher.observe(chunk)
-				responseWebSocketClosed = closed
+				respBodyStart := time.Now()
+				observation := responseCloseWatcher.observe(chunk)
+				terminal := observation.closed || endOfStream
+				responseWebSocketClosed = terminal
+				recordWebSocketFrames(ctx, reqCtx, metrics.WebSocketDirectionResponse, observation, len(chunk))
+				recordWebSocketFirstFrame(ctx, reqCtx, len(chunk))
 				if len(chunk) > 0 {
 					s.director.HandleResponseBody(ctx, reqCtx, false)
 				}
-				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
-				if closed {
-					s.finishWebSocketResponse(ctx, reqCtx)
+				if terminal {
+					status := websocketCloseStatusFromObservation(metrics.WebSocketDirectionResponse, observation)
+					if !observation.closed {
+						status = websocketCloseStatusWithoutFrame(metrics.WebSocketDirectionResponse, fwkrh.TerminationCauseError)
+					}
+					s.finishWebSocketResponse(ctx, reqCtx, status)
 				}
+				reqCtx.respBodyResp = generateResponseBodyResponses(chunk, endOfStream, reqCtx.Response.DynamicMetadata)
+				reqCtx.responseProcessingDuration += time.Since(respBodyStart)
 				break
 			}
 

@@ -26,7 +26,7 @@ The tables in this document show complete metric names.
 
 | Component | Metric prefix | Scope |
 |---|---|---|
-| EPP / router pod | `llm_d_epp_` | EPP request and latency, in-flight load, pool, scheduler, plugin, data layer, flow control, disaggregation, ext_proc, prefix indexer, multimodal, fairness, predicted latency, model rewrite, and KV-cache metrics. |
+| EPP / router pod | `llm_d_epp_` | EPP request and latency, WebSocket session, in-flight load, pool, scheduler, plugin, data layer, flow control, disaggregation, ext_proc, prefix indexer, multimodal, fairness, predicted latency, model rewrite, and KV-cache metrics. |
 | Model server / engine | Engine-specific | Metrics exposed by the model server implementation. |
 | P/D sidecar | `llm_d_disagg_sidecar_`, `moriio_dns_` | Disaggregation request, stage latency/error, tool-calling request-field outcome, and MoRI-IO peer DNS re-resolution metrics. |
 
@@ -148,6 +148,22 @@ lifecycle handled by the router.
 | `llm_d_epp_request_streaming_tpot_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time per output token for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_request_streaming_itl_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Inter-token latency for streaming. Carries a trace exemplar; see [Exemplars](#exemplars). |
 | `llm_d_epp_body_fields_sanitized_total` | Counter | `component`, `route`, `action` | External text requests where EPP stripped or rejected client prompt token IDs, render fingerprints, KV transfer fields, or EC transfer fields. |
+
+### WebSocket sessions
+
+WebSocket sessions use dedicated transport metrics because EPP forwards RFC 6455
+frames without parsing their payloads. Token usage is therefore not observed for
+those sessions.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_websocket_sessions_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Scheduled WebSocket sessions. |
+| `llm_d_epp_websocket_sessions_active` | Gauge | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | WebSocket sessions currently open. |
+| `llm_d_epp_websocket_session_duration_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time from request receipt to session completion. Carries a trace exemplar; see [Exemplars](#exemplars). |
+| `llm_d_epp_websocket_first_frame_latency_seconds` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface` | Time from request receipt to the first response body bytes. Carries a trace exemplar; see [Exemplars](#exemplars). |
+| `llm_d_epp_websocket_frames_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `direction` | Complete RFC 6455 frames observed in the request or response direction. |
+| `llm_d_epp_websocket_frame_bytes` | Histogram | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `direction` | Body bytes observed in each ext_proc HttpBody chunk. |
+| `llm_d_epp_websocket_close_total` | Counter | `model_name`, `target_model_name`, `fairness_id`, `priority`, `api_surface`, `direction`, `close_code` | Session endings by direction and bounded close status. |
 
 Requests answered locally by a responder, such as `GET /v1/models`, are not counted in
 `llm_d_epp_request_total` or `llm_d_epp_request_size_bytes`. A responder error is counted in

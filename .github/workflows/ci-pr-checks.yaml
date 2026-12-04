@@ -391,6 +391,7 @@ jobs:
           buildx-outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.image.archive }}.tar
           commit-sha: ${{ github.sha }}
           build-ref: ${{ github.head_ref || github.ref_name }}
+          websocket-echo-enabled: ${{ matrix.image.name == 'epp' && 'true' || 'false' }}
 
       - name: Pull ${{ matrix.image.name }} image
         if: ${{ matrix.image.source == 'pull' }}
